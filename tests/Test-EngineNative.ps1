@@ -54,6 +54,10 @@ Assert-True ((& $module { param($path) Read-SfsuStoreEstimate $path } $estimate)
 Import-Module (Join-Path $repository 'App/Scripts/Sfsu.Policy.psm1')
 $profile=[pscustomobject]@{ProfilePath=(Join-Path $root 'Source');ProfileSid='S-1-5-21-1-2-3-1001'}
 $review=[pscustomobject]@{Profile=$profile;CloudRoots=@([pscustomobject]@{Path='D:\Cloud & Files';Source='fixture'});AdditionalCloudRoots=@();BrowserRoots=@();AdditionalBrowserRoots=@();Reviewed=$true}
+$inside=Join-Path $profile.ProfilePath 'Extra'; $outside=Join-Path $root 'Additional & Files'; $excluded=Join-Path $outside 'Omitted'
+foreach ($directory in @($inside,$outside,$excluded)) { [void][IO.Directory]::CreateDirectory($directory) }
+$review | Add-Member NoteProperty AdditionalInclusions @($inside,$outside)
+$review | Add-Member NoteProperty AdditionalExclusions @($excluded)
 $policyPath=Join-Path $root 'policy.xml'
 New-SfsuMigrationPolicy -Path $policyPath -Review $review -PackageRoot $repository | Out-Null
 $xsd=Join-Path $repository 'App/User State Migration Tool/amd64/MigXML.xsd'
@@ -62,7 +66,7 @@ if (Test-Path -LiteralPath $xsd) {
     [void]$settings.Schemas.Add('',$xsd)
     $reader=[Xml.XmlReader]::Create($policyPath,$settings)
     try { while ($reader.Read()) { } } finally { $reader.Dispose() }
-    Assert-True $true 'Generated campus migration XML passes the supplied Microsoft MigXML schema.'
+    Assert-True $true 'Generated campus migration XML, including generic folder inclusions/exclusions, passes the supplied Microsoft MigXML schema.'
 } else { Write-Output 'SKIP: vendor MigXML.xsd is absent; XML schema check requires the separately supplied payload.' }
 Write-Output ("PASS: $script:Assertions native-engine assertions on PowerShell "+$PSVersionTable.PSVersion)
 Write-Output ('Validation artifacts: '+$root)

@@ -228,14 +228,14 @@ try {
         $window=@([Windows.Forms.Application]::OpenForms | Where-Object Text -eq 'Assign Display Name')
         if (-not $window.Count) { return }
         $manualDriver.Stop(); $dialogWindow=$window[0]
-        $confirm=@($dialogWindow.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] })[0]
-        $script:ManualDialogChecks=$dialogWindow.Font.SizeInPoints -eq 20 -and $confirm.Height -ge $confirm.Font.Height*2
+        $fields=@($dialogWindow.Controls | Where-Object { $_ -is [Windows.Forms.TextBox] })
+        $script:ManualDialogChecks=$dialogWindow.Font.SizeInPoints -eq 20 -and $fields.Count -eq 2 -and @($fields | Where-Object { $_.Height -lt $_.Font.Height }).Count -eq 0 -and @($dialogWindow.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] }).Count -eq 0
         Save-FormImage $dialogWindow 'manual-name-large-text.png'
         $dialogWindow.CancelButton.PerformClick()
     })
     $manualDriver.Start()
     try { Show-SfsuManualIdentity } finally { $manualDriver.Dispose() }
-    Assert-True $script:ManualDialogChecks 'Manual name confirmation remains readable with the saved 200 percent text size.'
+    Assert-True $script:ManualDialogChecks 'Manual identity fields remain readable at 200 percent text without a confirmation checkbox.'
 } finally { $main.Dispose() }
 Assert-True (-not $script:SfsuUi.AppearanceTimer.Enabled) 'Closing the main form stops appearance monitoring.'
 Assert-True (@(Get-ChildItem (Join-Path $testRoot 'App/Settings') -Force).Count -eq 1) 'All preference artifacts stay inside the toolkit settings directory.'

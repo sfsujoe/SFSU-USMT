@@ -1,7 +1,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Logging.psm1')
-$script:PolicyVersion='2026.11.24.1'
+$script:PolicyVersion='2026.11.26.1'
 
 function Read-SfsuSmallText([string]$Path) {
     $info=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -11,7 +11,7 @@ function Read-SfsuSmallText([string]$Path) {
     try { $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
-function Expand-SfsuProfileLocation([string]$Value,$Profile,[switch]$CloudRoot) {
+function Expand-SfsuProfileLocation([string]$Value,$Profile,[switch]$CloudRoot,[switch]$AllowProfileRoot) {
     $path=$Profile.ProfilePath
     $windows=[Environment]::GetFolderPath('Windows')
     $values=@{
@@ -44,9 +44,9 @@ function Expand-SfsuProfileLocation([string]$Value,$Profile,[switch]$CloudRoot) 
     }
     if ($Value -match '[%*?\x00-\x1f]' -or -not [IO.Path]::IsPathRooted($Value) -or $Value -match '^\\[^\\]') { throw 'Provider path is unresolved, relative or contains unsupported pattern characters.' }
     $full=[IO.Path]::GetFullPath($Value).TrimEnd('\')
-    if ($full -ieq $path.TrimEnd('\')) { throw 'A cloud exclusion cannot be the entire employee profile.' }
+    if (-not $AllowProfileRoot -and $full -ieq $path.TrimEnd('\')) { throw 'A folder exclusion cannot be the entire employee profile.' }
     if ($full -eq [IO.Path]::GetPathRoot($full).TrimEnd('\')) {
-        if (-not $CloudRoot -or $full -ieq $env:SystemDrive -or $full -ieq [IO.Path]::GetPathRoot($path).TrimEnd('\')) { throw 'A cloud exclusion cannot be a whole volume containing Windows or the employee profile.' }
+        if (-not $CloudRoot -or $full -ieq $env:SystemDrive -or $full -ieq [IO.Path]::GetPathRoot($path).TrimEnd('\')) { throw 'A folder selection cannot be a whole volume containing Windows or the employee profile.' }
         $full+='\' # A dedicated cloud mount can occupy a separate volume.
     }
     $full
@@ -167,18 +167,19 @@ function Get-SfsuLocationReview($Profile) {
         } catch { $issues.Add('Firefox custom profiles need manual review.') }
     }
     $issues.Add('Review custom Box Sync, Google Drive mirror/stream, relocated caches, portable browsers and other provider locations not represented by registrations. No cloud sync-status audit is performed.')
-    [pscustomobject]@{Profile=$Profile;CloudRoots=$roots.ToArray();BrowserRoots=$browsers.ToArray();RedirectedFolders=$redirected.ToArray();Issues=$issues.ToArray();Reviewed=$false;AdditionalCloudRoots=@();AdditionalBrowserRoots=@()}
+    [pscustomobject]@{Profile=$Profile;CloudRoots=$roots.ToArray();BrowserRoots=$browsers.ToArray();RedirectedFolders=$redirected.ToArray();Issues=$issues.ToArray();Reviewed=$false;AdditionalCloudRoots=@();AdditionalBrowserRoots=@();AdditionalInclusions=@();AdditionalExclusions=@();OtherProfiles=@();PackageRoot=''}
 }
 
-function Add-SfsuXmlPattern($Document,$ObjectSet,[string]$Type,[string]$Value) {
-    $node=$Document.CreateElement('pattern'); $node.SetAttribute('type',$Type); $node.InnerText=$Value; [void]$ObjectSet.AppendChild($node)
+function Resolve-SfsuAdditionalFolder([string]$Path,$Profile,[switch]$Include,[switch]$MustExist) {
+    if ($Path -match '[%*?\x00-\x1f]') { throw 'Choose a literal folder path without variables or wildcard characters.' }
+    $full=Expand-SfsuProfileLocation $Path $Profile -AllowProfileRoot:$Include
+    if ($full -notmatch '^[A-Za-z]:\\' -or ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))).DriveType -ne [IO.DriveType]::Fixed) { throw 'Choose a folder on a local fixed drive.' }
+    if ($MustExist -and -not [IO.Directory]::Exists($full)) { throw ('The selected folder is unavailable: '+$full) }
+    $full
 }
 
-function New-SfsuMigrationPolicy {
-    param([string]$Path,$Review,[string]$PackageRoot,[string[]]$OtherProfiles=@())
-    if (-not $Review.Reviewed) { throw 'Review cloud and custom browser locations before capture.' }
-    $document=New-Object Xml.XmlDocument
-    $migration=$document.CreateElement('migration'); $migration.SetAttribute('urlid','https://sfsu.edu/usmt/policy/'+$script:PolicyVersion); [void]$document.AppendChild($migration)
+function Get-SfsuCaptureFolderPolicy {
+    param($Review,[string]$PackageRoot='',[string[]]$OtherProfiles=@())
     $profile=$Review.Profile
     $cloud=@(foreach ($location in @($Review.CloudRoots | ForEach-Object Path)+@($Review.AdditionalCloudRoots)) {
         $resolved=Expand-SfsuProfileLocation $location $profile -CloudRoot
@@ -188,11 +189,56 @@ function New-SfsuMigrationPolicy {
             if ($target -ine $resolved) { $target }
         }
     })
+    $inclusions=@(); $exclusions=@()
+    if ($Review.PSObject.Properties['AdditionalInclusions']) {
+        $inclusions=@($Review.AdditionalInclusions | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $profile -Include -MustExist } | Sort-Object -Unique)
+    }
+    if ($Review.PSObject.Properties['AdditionalExclusions']) {
+        $exclusions=@(foreach ($location in $Review.AdditionalExclusions) {
+            $resolved=Resolve-SfsuAdditionalFolder $location $profile
+            $resolved
+            if ([IO.Directory]::Exists($resolved)) {
+                $target=Expand-SfsuProfileLocation ([Sfsu.Engine.Locations]::FinalDirectory($resolved)) $profile
+                if ($target -ine $resolved) { $target }
+            }
+        })
+    }
     $browserRoots=@(
         [pscustomobject]@{Browser='Edge';Path=(Join-Path $profile.ProfilePath 'AppData/Local/Microsoft/Edge/User Data')},
         [pscustomobject]@{Browser='Chrome';Path=(Join-Path $profile.ProfilePath 'AppData/Local/Google/Chrome/User Data')},
         [pscustomobject]@{Browser='Firefox';Path=(Join-Path $profile.ProfilePath 'AppData/Roaming/Mozilla/Firefox/Profiles')}
     )+@($Review.BrowserRoots)+@($Review.AdditionalBrowserRoots)
+    $excluded=@($cloud)+@($exclusions)+@($OtherProfiles)+@($PackageRoot)+@(
+        '%WINDIR%\Temp','%WINDIR%\SoftwareDistribution\Download',
+        '%CSIDL_COMMON_APPDATA%\Microsoft\Windows Defender','%CSIDL_COMMON_APPDATA%\Microsoft\Windows Defender Advanced Threat Protection',
+        '%PROGRAMFILES%\Windows Defender','%PROGRAMFILES%\Windows Defender Advanced Threat Protection','%CSIDL_LOCAL_APPDATA%\Temp'
+    )
+    foreach ($browser in $browserRoots) {
+        $root=Expand-SfsuProfileLocation $browser.Path $profile
+        foreach ($cache in @('Cache','Code Cache','GPUCache','cache2','startupCache','shader-cache','Service Worker\CacheStorage')) {
+            $excluded+=@(($root+'\'+$cache),($root+'\*\'+$cache))
+        }
+    }
+    $excluded=@($excluded | Where-Object { $_ } | Sort-Object -Unique)
+    $localAppData=Expand-SfsuProfileLocation '%LOCALAPPDATA%' $profile
+    $display=@($excluded | ForEach-Object {
+        $_.Replace('%WINDIR%',[Environment]::GetFolderPath('Windows')).Replace('%CSIDL_COMMON_APPDATA%',[Environment]::GetFolderPath('CommonApplicationData')).Replace('%PROGRAMFILES%',[Environment]::GetFolderPath('ProgramFiles')).Replace('%CSIDL_LOCAL_APPDATA%',$localAppData)
+    } | Sort-Object -Unique)
+    [pscustomobject]@{CloudRoots=@($cloud | Sort-Object -Unique);BrowserRoots=$browserRoots;ExcludedFolders=$excluded;DisplayExcludedFolders=$display;AdditionalInclusions=$inclusions;AdditionalExclusions=@($exclusions | Sort-Object -Unique)}
+}
+
+function Add-SfsuXmlPattern($Document,$ObjectSet,[string]$Type,[string]$Value) {
+    $node=$Document.CreateElement('pattern'); $node.SetAttribute('type',$Type); $node.InnerText=$Value; [void]$ObjectSet.AppendChild($node)
+}
+
+function New-SfsuMigrationPolicy {
+    param([string]$Path,$Review,[string]$PackageRoot,[string[]]$OtherProfiles=@())
+    if (-not $Review.Reviewed) { throw 'Review included and excluded folders before capture.' }
+    $document=New-Object Xml.XmlDocument
+    $migration=$document.CreateElement('migration'); $migration.SetAttribute('urlid','https://sfsu.edu/usmt/policy/'+$script:PolicyVersion); [void]$document.AppendChild($migration)
+    $profile=$Review.Profile
+    $folders=Get-SfsuCaptureFolderPolicy $Review $PackageRoot $OtherProfiles
+    $browserRoots=$folders.BrowserRoots
     foreach ($context in @('User','System')) {
         $component=$document.CreateElement('component'); $component.SetAttribute('type','Documents'); $component.SetAttribute('context',$context); [void]$migration.AppendChild($component)
         $display=$document.CreateElement('displayName'); $display.InnerText='SFSU policy '+$context; [void]$component.AppendChild($display)
@@ -205,13 +251,8 @@ function New-SfsuMigrationPolicy {
             $scriptNode.InnerText='MigXmlHelper.GenerateDrivePatterns("* [*.'+$extension+']", "Fixed")'
             [void]$objects.AppendChild($scriptNode)
         }
-        $excluded=@($cloud)+@($OtherProfiles)+@($PackageRoot)+@(
-            '%WINDIR%\Temp','%WINDIR%\SoftwareDistribution\Download',
-            '%CSIDL_COMMON_APPDATA%\Microsoft\Windows Defender','%CSIDL_COMMON_APPDATA%\Microsoft\Windows Defender Advanced Threat Protection',
-            '%PROGRAMFILES%\Windows Defender','%PROGRAMFILES%\Windows Defender Advanced Threat Protection',
-            '%CSIDL_LOCAL_APPDATA%\Temp'
-        )
-        foreach ($root in @($excluded | Where-Object { $_ } | Sort-Object -Unique)) {
+        foreach ($root in $folders.ExcludedFolders) {
+            if ($context -eq 'User' -and $root.StartsWith($profile.ProfilePath.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { $root='%CSIDL_PROFILE%'+$root.Substring($profile.ProfilePath.TrimEnd('\').Length) }
             $base=$root.TrimEnd('\'); if ($base -match '^[A-Za-z]:$') { $base+='\' }
             Add-SfsuXmlPattern $document $objects File ($base+' [*]')
             Add-SfsuXmlPattern $document $objects File ($root.TrimEnd('\')+'\* [*]')
@@ -222,9 +263,6 @@ function New-SfsuMigrationPolicy {
         foreach ($browser in $browserRoots) {
             $root=Expand-SfsuProfileLocation $browser.Path $profile
             if ($context -eq 'User' -and $root.StartsWith($profile.ProfilePath.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { $root='%CSIDL_PROFILE%'+$root.Substring($profile.ProfilePath.TrimEnd('\').Length) }
-            foreach ($cache in @('Cache','Code Cache','GPUCache','cache2','startupCache','shader-cache','Service Worker\CacheStorage')) {
-                foreach ($suffix in @(('\'+$cache),('\*\'+$cache))) { Add-SfsuXmlPattern $document $objects File ($root+$suffix+'\* [*]') }
-            }
             if ($context -eq 'User') {
                 if ($browser.Browser -notin @('Edge','Chrome','Firefox')) { throw 'Custom browser roots must identify Edge, Chrome or Firefox.' }
                 $include=$document.CreateElement('include'); [void]$rules.AppendChild($include)
@@ -235,13 +273,24 @@ function New-SfsuMigrationPolicy {
                 if ($browser.Browser -eq 'Firefox') { Add-SfsuXmlPattern $document $files File ($root+'\*\bookmarkbackups [*]'); Add-SfsuXmlPattern $document $files File ($root+'\*\bookmarkbackups\* [*]') }
             }
         }
+        foreach ($folder in $folders.AdditionalInclusions) {
+            $insideProfile=$folder -ieq $profile.ProfilePath.TrimEnd('\') -or $folder.StartsWith($profile.ProfilePath.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)
+            if (($insideProfile -and $context -eq 'User') -or (-not $insideProfile -and $context -eq 'System')) {
+                $root=$folder
+                if ($insideProfile) { $root='%CSIDL_PROFILE%'+$folder.Substring($profile.ProfilePath.TrimEnd('\').Length) }
+                $include=$document.CreateElement('include'); [void]$rules.AppendChild($include)
+                $files=$document.CreateElement('objectSet'); [void]$include.AppendChild($files)
+                Add-SfsuXmlPattern $document $files File ($root+' [*]')
+                Add-SfsuXmlPattern $document $files File ($root+'\* [*]')
+            }
+        }
         if ($context -eq 'User') {
             $include=$document.CreateElement('include'); [void]$rules.AppendChild($include); $files=$document.CreateElement('objectSet'); [void]$include.AppendChild($files)
             foreach ($name in @('profiles.ini','installs.ini')) { Add-SfsuXmlPattern $document $files File ('%CSIDL_APPDATA%\Mozilla\Firefox ['+$name+']') }
         }
     }
     Write-SfsuAtomicText $Path $document.OuterXml
-    [pscustomobject]@{Version=$script:PolicyVersion;CloudRoots=@($cloud | Sort-Object -Unique);BrowserRoots=$browserRoots;AssumesCloudUploadsComplete=$true;Efs='copyraw';EncryptedStore=$false}
+    [pscustomobject]@{Version=$script:PolicyVersion;CloudRoots=$folders.CloudRoots;BrowserRoots=$browserRoots;AdditionalInclusions=$folders.AdditionalInclusions;AdditionalExclusions=$folders.AdditionalExclusions;ExcludedFolders=$folders.ExcludedFolders;AssumesCloudUploadsComplete=$true;Efs='copyraw';EncryptedStore=$false}
 }
 
 function Set-SfsuGeneratedConfig([string]$Path) {
@@ -274,4 +323,4 @@ function Set-SfsuGeneratedConfig([string]$Path) {
     $defender
 }
 
-Export-ModuleMember -Function Get-SfsuLocationReview,New-SfsuMigrationPolicy,Set-SfsuGeneratedConfig,Expand-SfsuProfileLocation
+Export-ModuleMember -Function Get-SfsuLocationReview,New-SfsuMigrationPolicy,Set-SfsuGeneratedConfig,Expand-SfsuProfileLocation,Resolve-SfsuAdditionalFolder,Get-SfsuCaptureFolderPolicy

@@ -54,19 +54,52 @@ try {
     $dialog.Add_Shown({param($sender,$event) $sender.Tag.Password.Text='Cancel-Synthetic!55'; $sender.Tag.Confirm.Text=$sender.Tag.Password.Text; $sender.CancelButton.PerformClick()})
     try { Assert-True ($dialog.ShowDialog($main) -eq 'Cancel' -and $null -eq $dialog.Tag.Options -and -not $dialog.Tag.Password.Text -and -not $dialog.Tag.Confirm.Text) 'Cancelling an account dialog clears its inputs and produces no account settings.' } finally { $dialog.Dispose() }
 
-    $profile=[pscustomobject]@{ProfilePath='C:\Users\Synthetic';DisplayName='Synthetic Employee'}
-    $reviewPlan=[pscustomobject]@{Profile=$profile;CloudRoots=@([pscustomobject]@{Path='D:\Cloud & Files';Source='synthetic provider'});BrowserRoots=@();RedirectedFolders=@('Personal: D:\Cloud & Files\Documents');Issues=@('Review custom cloud locations.');Reviewed=$false;AdditionalCloudRoots=@();AdditionalBrowserRoots=@()}
+    $profile=[pscustomobject]@{ProfilePath=(Join-Path $root 'Profile');DisplayName='Synthetic Employee'}
+    $script:addedInclude=Join-Path $root 'Additional & Files'; $script:addedExclude=Join-Path $script:addedInclude 'Omitted'
+    foreach ($path in @($profile.ProfilePath,$script:addedInclude,$script:addedExclude)) { [void][IO.Directory]::CreateDirectory($path) }
+    $reviewPlan=[pscustomobject]@{Profile=$profile;CloudRoots=@([pscustomobject]@{Path='D:\Cloud & Files';Source='synthetic provider'});BrowserRoots=@();RedirectedFolders=@('Personal: D:\Shared\Documents');Issues=@('A folder needs review.');Reviewed=$false;AdditionalCloudRoots=@();AdditionalBrowserRoots=@()}
+    # Substitute only the native picker response, then exercise real add/remove,
+    # acceptance and policy-validation handlers on actual WinForms controls.
+    function Select-SfsuCaptureFolder($Owner,[string]$Description,[string]$InitialPath) {
+        Assert-True ($Owner -is [Windows.Forms.Form] -and $InitialPath -eq $profile.ProfilePath) 'The directory picker is owned by the review dialog and starts at the selected profile.'
+        $script:PickerSelection
+    }
     $dialog=New-SfsuCaptureLocationDialog $reviewPlan
     $dialog.Add_Shown({
         param($sender,$event)
-        $sender.AcceptButton.PerformClick(); Assert-True ($sender.Tag.Error.Text -match 'Confirm') 'Capture requires an explicit location review.'
-        $sender.Tag.Cloud.Text='D:\Additional cloud'; $sender.Tag.Browser.Text='Firefox|D:\Custom Firefox'; $sender.Tag.Confirmed.Checked=$true
+        $state=$sender.Tag
+        Assert-True ($sender.Text -eq 'Review included and excluded folders' -and @($sender.Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] -or ($_ -is [Windows.Forms.TextBox] -and -not $_.ReadOnly) }).Count -eq 0) 'General folder review has directory-picking actions and no editable path fields or confirmation checkbox.'
+        Assert-True ($state.Excluded.Items -contains 'D:\Cloud & Files' -and $state.Included.Items.Count -eq 0) 'Existing excluded folders appear before any additions.'
+        $state.Excluded.SelectedIndex=0
+        Assert-True (-not $state.RemoveExcluded.Enabled) 'Existing policy exclusions cannot be removed as custom additions.'
+        $script:PickerSelection=$null; $state.AddIncluded.PerformClick()
+        Assert-True ($state.Included.Items.Count -eq 0 -and -not $state.Error.Text) 'Cancelling the picker leaves the folder list unchanged.'
+        $script:PickerSelection='C:\'; $state.AddIncluded.PerformClick()
+        Assert-True ($state.Included.Items.Count -eq 0 -and $state.Error.Text -match 'whole volume') 'Invalid folder selection stays in the dialog without changing the list.'
+        $script:PickerSelection=$script:addedInclude; $state.AddIncluded.PerformClick(); $state.AddIncluded.PerformClick()
+        Assert-True ($state.Included.Items.Count -eq 1 -and $state.Included.Items -contains $script:addedInclude -and -not $state.Error.Text) 'Picking the same inclusion twice displays one literal folder and clears earlier errors.'
+        $state.Included.SelectedItem=$script:addedInclude; $state.RemoveIncluded.PerformClick()
+        Assert-True ($state.Included.Items.Count -eq 0) 'A mistaken added inclusion can be removed.'
+        $state.AddIncluded.PerformClick()
+        $script:PickerSelection=$script:addedExclude; $state.AddExcluded.PerformClick()
+        Assert-True ($state.Excluded.Items -contains $script:addedExclude -and -not $reviewPlan.Reviewed -and -not $reviewPlan.PSObject.Properties['AdditionalExclusions']) 'Added exclusions appear immediately while the original review stays unchanged before acceptance.'
+        $state.Excluded.SelectedItem=$script:addedExclude; $state.RemoveExcluded.PerformClick()
+        Assert-True ($state.Excluded.Items -notcontains $script:addedExclude -and $state.Excluded.Items -contains 'D:\Cloud & Files') 'Removing a custom exclusion preserves existing exclusions.'
+        $state.AddExcluded.PerformClick()
         Save-Dialog $sender 'capture-locations-normal.png'
         $sender.AcceptButton.PerformClick()
     })
     try {
-        Assert-True ($dialog.ShowDialog($main) -eq 'OK' -and $reviewPlan.Reviewed -and $reviewPlan.AdditionalCloudRoots.Count -eq 1 -and $reviewPlan.AdditionalBrowserRoots.Count -eq 1) 'Reviewed custom cloud and browser roots are attached to the selected profile.'
+        Assert-True ($dialog.ShowDialog($main) -eq 'OK' -and $reviewPlan.Reviewed -and $reviewPlan.AdditionalInclusions -contains $script:addedInclude -and $reviewPlan.AdditionalExclusions -contains $script:addedExclude) 'Use these folders accepts general inclusion/exclusion choices without a checkbox.'
     } finally { $dialog.Dispose() }
+    $beforeCancel=ConvertTo-Json $reviewPlan -Depth 8
+    $dialog=New-SfsuCaptureLocationDialog $reviewPlan
+    $dialog.Add_Shown({param($sender,$event) $sender.Tag.Included.SelectedIndex=0; $sender.Tag.RemoveIncluded.PerformClick(); $sender.CancelButton.PerformClick()})
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'Cancel' -and (ConvertTo-Json $reviewPlan -Depth 8) -ceq $beforeCancel) 'Cancelling an edited review discards all draft changes.' } finally { $dialog.Dispose() }
+    $emptyReview=$reviewPlan.PSObject.Copy(); $emptyReview.AdditionalInclusions=@(); $emptyReview.AdditionalExclusions=@(); $emptyReview.Reviewed=$false
+    $dialog=New-SfsuCaptureLocationDialog $emptyReview
+    $dialog.Add_Shown({param($sender,$event) $sender.AcceptButton.PerformClick()})
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'OK' -and $emptyReview.Reviewed) 'Existing folder rules can be accepted without adding a folder or checking a box.' } finally { $dialog.Dispose() }
 
     $dialog=New-SfsuCancellationDialog 'Restore backups'
     $dialog.Add_Shown({

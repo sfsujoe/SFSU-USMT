@@ -560,7 +560,7 @@ if ($IncludeUi) {
             $fields=@($testDialogWindow[0].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Sort-Object Top)
             if ($fields.Count -ne 2) { throw 'Manual domain identity requires ID and name fields.' }
             $fields[0].Text='AB00123'; $fields[1].Text='Synthetic Manual UI'
-            ($testDialogWindow[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] }).Checked=$true
+            Assert-True (@($testDialogWindow[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] }).Count -eq 0) 'Domain name assignment has no confirmation checkbox.'
             ($testDialogWindow[0].Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq 'Assign Display Name' }).PerformClick()
         })
         $manualTimer.Start()
@@ -577,7 +577,7 @@ if ($IncludeUi) {
             $field=@($window[0].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] })
             $script:LocalNameOnly=(@($field | Where-Object { -not $_.ReadOnly }).Count -eq 1 -and @($field | Where-Object Text -eq 'local-tech').Count -eq 1)
             ($field | Where-Object { -not $_.ReadOnly }).Text='Synthetic Local UI'
-            ($window[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] }).Checked=$true
+            Assert-True (@($window[0].Controls | Where-Object { $_ -is [Windows.Forms.CheckBox] }).Count -eq 0) 'Local name assignment has no confirmation checkbox.'
             $bitmap=New-Object Drawing.Bitmap($window[0].Width,$window[0].Height)
             try { $window[0].DrawToBitmap($bitmap,(New-Object Drawing.Rectangle(0,0,$bitmap.Width,$bitmap.Height))); $bitmap.Save((Join-Path $testRoot 'assign-local-name.png')) } finally { $bitmap.Dispose() }
             ($window[0].Controls | Where-Object { $_ -is [Windows.Forms.Button] -and $_.Text -eq 'Assign Display Name' }).PerformClick()

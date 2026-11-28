@@ -143,5 +143,46 @@ try {
 Assert-True ($LASTEXITCODE -eq 0) 'The normal startup configuration probe exits cleanly without displaying the GUI.'
 $startup=ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $testRoot 'startup-probe.json')))
 Assert-True ($startup.MainWindow -eq 'Maximized' -and $startup.AuthenticationWindow -eq 'Normal' -and $startup.AuthenticationPosition -eq 'CenterParent') 'Normal startup maximizes the main window while keeping authentication normal and centered.'
+# Exercise the real startup Shown handler/message queue with a competing form.
+# Both windows stay offscreen; startup inventory/authentication is stubbed out.
+$focusProbe=@'
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class SfsuStartupFocusProbe { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
+$script:startupRival=New-Object Windows.Forms.Form
+$script:startupRival.ShowInTaskbar=$false; $script:startupRival.StartPosition='Manual'; $script:startupRival.Location=New-Object Drawing.Point(-30000,-30000)
+function Start-SfsuInitialUi {
+    $script:startupRival.Show(); $script:startupRival.BringToFront(); $script:startupRival.Activate()
+    $script:rivalWasForeground=[SfsuStartupFocusProbe]::GetForegroundWindow() -eq $script:startupRival.Handle
+}
+$form.WindowState='Normal'; $form.ShowInTaskbar=$false; $form.StartPosition='Manual'; $form.Location=New-Object Drawing.Point(-30000,-30000)
+$script:focusResult=@{Error='Startup focus probe timed out.'}
+$deadline=New-Object Windows.Forms.Timer; $deadline.Interval=5000
+$deadline.Add_Tick({ $deadline.Stop(); $form.Close() })
+$form.Add_Shown({
+    [void]$form.BeginInvoke([Action]{
+        try {
+            $script:focusResult=@{
+                RivalInitiallyForeground=$script:rivalWasForeground
+                MainForeground=([SfsuStartupFocusProbe]::GetForegroundWindow() -eq $form.Handle)
+                KeyboardFocus=$form.ContainsFocus
+                TopMost=$form.TopMost
+                Error=''
+            }
+            $script:startupRival.Activate(); [Windows.Forms.Application]::DoEvents()
+            $script:focusResult.CanSwitchAway=([SfsuStartupFocusProbe]::GetForegroundWindow() -eq $script:startupRival.Handle)
+        } catch { $script:focusResult=@{Error=$_.Exception.ToString()} }
+        finally { $deadline.Stop(); $form.Close() }
+    })
+})
+try { $deadline.Start(); [void]$form.ShowDialog() }
+finally { $deadline.Dispose(); $form.Dispose(); $script:startupRival.Dispose() }
+[IO.File]::WriteAllText((Join-Path $packageRoot 'startup-focus.json'),(ConvertTo-Json $script:focusResult))
+'@
+[IO.File]::WriteAllText($uiPath,$uiSource.Replace($showCall,$focusProbe))
+& powershell.exe -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File (Join-Path $testRoot 'App/Scripts/Start-SfsuUsmt.ps1')
+Assert-True ($LASTEXITCODE -eq 0) 'The offscreen startup focus probe exits cleanly.'
+$focus=ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $testRoot 'startup-focus.json')))
+Assert-True (-not $focus.Error) ('The startup focus probe completes: '+$focus.Error)
+Assert-True ($focus.RivalInitiallyForeground -and $focus.MainForeground -and $focus.KeyboardFocus) 'Normal startup brings the main form above a competing form with keyboard focus.'
+Assert-True (-not $focus.TopMost -and $focus.CanSwitchAway) 'The main form returns to normal stacking and lets the technician switch away without reclaiming focus.'
 Write-Output ("PASS: $script:Assertions assertions on PowerShell "+$PSVersionTable.PSVersion)
 Write-Output ('Validation artifacts: '+$testRoot)

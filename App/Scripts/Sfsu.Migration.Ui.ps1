@@ -1,5 +1,6 @@
 # Loaded into the main UI scope. Passwords remain in SecureString objects only
 # for the active restore request and never enter saved plans or process arguments.
+Import-Module (Join-Path $PSScriptRoot 'Sfsu.Policy.psm1')
 function Initialize-SfsuAccountChoice($Choice) {
     # The shared palette uses owner drawing for custom-theme combo boxes.
     $Choice.DrawMode='OwnerDrawFixed'; $Choice.ItemHeight=$Choice.Font.Height+6
@@ -88,32 +89,83 @@ function New-SfsuLocalRestoreDialog($Plan) {
     $dialog
 }
 
+function Select-SfsuCaptureFolder($Owner,[string]$Description,[string]$InitialPath) {
+    $picker=New-Object Windows.Forms.FolderBrowserDialog
+    $picker.Description=$Description; $picker.ShowNewFolderButton=$false; $picker.SelectedPath=$InitialPath
+    try { if ($picker.ShowDialog($Owner) -eq 'OK') { $picker.SelectedPath } }
+    finally { $picker.Dispose() }
+}
+
+function Update-SfsuCaptureFolderLists($Dialog) {
+    $state=$Dialog.Tag
+    $folders=Get-SfsuCaptureFolderPolicy $state.Draft $state.PackageRoot $state.OtherProfiles
+    $state.Included.Items.Clear(); $state.Excluded.Items.Clear()
+    foreach ($path in $folders.AdditionalInclusions) { [void]$state.Included.Items.Add($path) }
+    foreach ($path in $folders.DisplayExcludedFolders) { [void]$state.Excluded.Items.Add($path) }
+    $state.Error.Text=''
+}
+
 function New-SfsuCaptureLocationDialog($Review) {
-    $dialog=New-Object Windows.Forms.Form; $dialog.Text='Review cloud and browser folders'; $dialog.ClientSize=New-Object Drawing.Size(700,700)
+    $dialog=New-Object Windows.Forms.Form; $dialog.Text='Review included and excluded folders'; $dialog.ClientSize=New-Object Drawing.Size(760,700)
     $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font
     $heading=New-Object Windows.Forms.Label; $heading.Text=$Review.Profile.DisplayName+'  |  '+$Review.Profile.ProfilePath; $dialog.Controls.Add($heading)
-    $description=New-Object Windows.Forms.Label; $description.Text='Cloud folders and caches below will be excluded. Cloud uploads are assumed complete. Review custom locations and redirected folders before backing up.'; $dialog.Controls.Add($description)
-    $detected=New-Object Windows.Forms.TextBox; $detected.Multiline=$true; $detected.ReadOnly=$true; $detected.ScrollBars='Both'; $detected.WordWrap=$false; $detected.AccessibleName='Detected cloud exclusions and redirected folders'
-    $detected.Text=(@($Review.CloudRoots | ForEach-Object { $_.Path+' ('+$_.Source+')' })+@('','Redirected folders:')+@($Review.RedirectedFolders)+@('','Review notes:')+@($Review.Issues)) -join "`r`n"; $dialog.Controls.Add($detected)
-    $cloudLabel=New-Object Windows.Forms.Label; $cloudLabel.Text='Additional cloud folders to exclude, one full path per line:'; $dialog.Controls.Add($cloudLabel)
-    $cloud=New-Object Windows.Forms.TextBox; $cloud.Multiline=$true; $cloud.ScrollBars='Vertical'; $cloud.AccessibleName='Additional cloud folder exclusions'; $dialog.Controls.Add($cloud)
-    $browserLabel=New-Object Windows.Forms.Label; $browserLabel.Text='Additional browser data folders, one per line: Edge|C:\Path, Chrome|C:\Path or Firefox|C:\Path'; $dialog.Controls.Add($browserLabel)
-    $browser=New-Object Windows.Forms.TextBox; $browser.Multiline=$true; $browser.ScrollBars='Vertical'; $browser.AccessibleName='Additional browser data folders'; $dialog.Controls.Add($browser)
-    $confirmed=New-Object Windows.Forms.CheckBox; $confirmed.Text='I reviewed the detected locations and added any missing cloud/browser folders.'; $dialog.Controls.Add($confirmed)
+    $description=New-Object Windows.Forms.Label; $description.Text='Add folders to include or exclude from this backup, including their subfolders. Exclusions take priority. EXE, MSI, OST and TMP files remain excluded.'; $dialog.Controls.Add($description)
+    $excludedLabel=New-Object Windows.Forms.Label; $excludedLabel.Text='Excluded folders (* matches subfolders):'; $dialog.Controls.Add($excludedLabel)
+    $excluded=New-Object Windows.Forms.ListBox; $excluded.HorizontalScrollbar=$true; $excluded.IntegralHeight=$false; $excluded.AccessibleName='Excluded folders'; $dialog.Controls.Add($excluded)
+    $addExcluded=New-SfsuButton $dialog 'Add excluded folder...' 0 200
+    $removeExcluded=New-SfsuButton $dialog 'Remove added exclusion' 0 220; $removeExcluded.Enabled=$false
+    $includedLabel=New-Object Windows.Forms.Label; $includedLabel.Text='Additional included folders:'; $dialog.Controls.Add($includedLabel)
+    $included=New-Object Windows.Forms.ListBox; $included.HorizontalScrollbar=$true; $included.IntegralHeight=$false; $included.AccessibleName='Additional included folders'; $dialog.Controls.Add($included)
+    $addIncluded=New-SfsuButton $dialog 'Add included folder...' 0 200
+    $removeIncluded=New-SfsuButton $dialog 'Remove added inclusion' 0 220; $removeIncluded.Enabled=$false
     $errorLabel=New-Object Windows.Forms.Label; Initialize-SfsuAccessibleStatus $errorLabel 'Alert'; $dialog.Controls.Add($errorLabel)
-    $ok=New-SfsuButton $dialog 'Use these locations' 0 180; $ok.Name='PrimaryAction'
+    $ok=New-SfsuButton $dialog 'Use these folders' 0 180; $ok.Name='PrimaryAction'
     $cancel=New-SfsuButton $dialog 'Cancel backup' 0 150; $cancel.DialogResult='Cancel'; $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
-    $dialog.Tag=[pscustomobject]@{Review=$Review;Cloud=$cloud;Browser=$browser;Confirmed=$confirmed;Error=$errorLabel}
+    $draft=$Review.PSObject.Copy()
+    foreach ($name in @('AdditionalInclusions','AdditionalExclusions')) {
+        $paths=@(); if ($Review.PSObject.Properties[$name]) { $paths=@($Review.$name) }
+        $draft | Add-Member NoteProperty $name $paths -Force
+    }
+    $others=@(); if ($Review.PSObject.Properties['OtherProfiles']) { $others=@($Review.OtherProfiles) }
+    $dialog.Tag=[pscustomobject]@{Review=$Review;Draft=$draft;Included=$included;Excluded=$excluded;AddIncluded=$addIncluded;AddExcluded=$addExcluded;RemoveIncluded=$removeIncluded;RemoveExcluded=$removeExcluded;Error=$errorLabel;PackageRoot=$script:SfsuUi.Root;OtherProfiles=$others}
+    $included.Add_SelectedIndexChanged({param($sender,$event) $sender.FindForm().Tag.RemoveIncluded.Enabled=$sender.SelectedIndex -ge 0})
+    $excluded.Add_SelectedIndexChanged({param($sender,$event) $sender.FindForm().Tag.RemoveExcluded.Enabled=@($sender.FindForm().Tag.Draft.AdditionalExclusions) -contains [string]$sender.SelectedItem})
+    foreach ($button in @($addIncluded,$addExcluded)) {
+        $button.Add_Click({
+            param($sender,$event)
+            $window=$sender.FindForm(); $state=$window.Tag; $isInclude=$sender -eq $state.AddIncluded
+            try {
+                $selected=Select-SfsuCaptureFolder $window $sender.Text $state.Review.Profile.ProfilePath
+                if (-not $selected) { return }
+                $path=Resolve-SfsuAdditionalFolder $selected $state.Review.Profile -Include:$isInclude -MustExist
+                $property=if ($isInclude) { 'AdditionalInclusions' } else { 'AdditionalExclusions' }
+                $state.Draft.$property=@(@($state.Draft.$property)+@($path) | Sort-Object -Unique)
+                Update-SfsuCaptureFolderLists $window
+            } catch { $state.Error.Text=$_.Exception.Message; Update-SfsuDialogLayout $window }
+        })
+    }
+    foreach ($button in @($removeIncluded,$removeExcluded)) {
+        $button.Add_Click({
+            param($sender,$event)
+            $window=$sender.FindForm(); $state=$window.Tag; $isInclude=$sender -eq $state.RemoveIncluded
+            $list=if ($isInclude) { $state.Included } else { $state.Excluded }
+            $property=if ($isInclude) { 'AdditionalInclusions' } else { 'AdditionalExclusions' }
+            $selected=[string]$list.SelectedItem
+            $state.Draft.$property=@($state.Draft.$property | Where-Object { $_ -ine $selected })
+            Update-SfsuCaptureFolderLists $window
+        })
+    }
     $ok.Add_Click({
         param($sender,$event)
         $window=$sender.FindForm(); $state=$window.Tag
-        try { Set-SfsuCaptureLocations -Review $state.Review -CloudText $state.Cloud.Text -BrowserText $state.Browser.Text -Confirmed $state.Confirmed.Checked | Out-Null; $window.DialogResult='OK'; $window.Close() }
+        try { Set-SfsuCaptureLocations -Review $state.Review -IncludedFolders @($state.Draft.AdditionalInclusions) -ExcludedFolders @($state.Draft.AdditionalExclusions) | Out-Null; $window.DialogResult='OK'; $window.Close() }
         catch { $state.Error.Text=$_.Exception.Message; Update-SfsuDialogLayout $window }
     })
+    Update-SfsuCaptureFolderLists $dialog
     Initialize-SfsuDialogLayout $dialog @(
-        @{Control=$heading;Kind='Label';Lines=2},@{Control=$description;Kind='Label';Lines=2},@{Control=$detected;Kind='TextArea';Lines=6},
-        @{Control=$cloudLabel;Kind='Label';Lines=1},@{Control=$cloud;Kind='TextArea';Lines=3},@{Control=$browserLabel;Kind='Label';Lines=2},@{Control=$browser;Kind='TextArea';Lines=3},
-        @{Control=$confirmed;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}
+        @{Control=$heading;Kind='Label';Lines=2},@{Control=$description;Kind='Label';Lines=2},@{Control=$excludedLabel;Kind='Label';Lines=1},@{Control=$excluded;Kind='TextArea';Lines=6},
+        @{Control=$addExcluded;Kind='Input'},@{Control=$removeExcluded;Kind='Input'},@{Control=$includedLabel;Kind='Label';Lines=1},@{Control=$included;Kind='TextArea';Lines=3},
+        @{Control=$addIncluded;Kind='Input'},@{Control=$removeIncluded;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}
     ) @($cancel,$ok)
     Register-SfsuThemedDialog $dialog
     $dialog

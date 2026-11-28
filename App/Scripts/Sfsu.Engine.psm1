@@ -270,11 +270,19 @@ function Assert-SfsuCaptureProfile($Profile) {
 function Invoke-SfsuCaptureReview {
     param([string]$PackageRoot,[object[]]$Profiles)
     if (@($Profiles).Count -eq 0) { throw 'Select at least one profile.' }
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation BackupPreparation -Steps @(@{Id='locations';Title='Review selected source profiles and cloud/browser locations'}) -Label 'Capture planning only; no employee files copied.'
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation BackupPreparation -Steps @(@{Id='locations';Title='Review selected source profiles and included/excluded folders'}) -Label 'Capture planning only; no employee files copied.'
     try {
         Start-SfsuLogStep $run locations
         $hostInfo=Assert-SfsuMigrationHost Backup
-        $reviews=foreach ($profile in $Profiles) { Assert-SfsuCaptureProfile $profile; Get-SfsuLocationReview $profile }
+        $registeredProfiles=@(Get-CimInstance -ClassName Win32_UserProfile)
+        $reviews=foreach ($profile in $Profiles) {
+            Assert-SfsuCaptureProfile $profile
+            $review=Get-SfsuLocationReview $profile
+            $review.PackageRoot=$PackageRoot
+            $review.OtherProfiles=@($registeredProfiles | Where-Object { $_.SID -ne $profile.ProfileSid -and -not $_.Special } | ForEach-Object LocalPath)
+            if (@($review.Issues).Count) { Write-SfsuLogEvent -Run $run -StepId locations -Message 'Folder discovery notes are available for this source.' -Details (@($review.Issues) -join "`r`n") }
+            $review
+        }
         Complete-SfsuLogStep $run locations Passed 'Source locations discovered. Technician review is required before capture.'
         Complete-SfsuLogRun $run Completed 'Review the discovered roots and add any missing custom locations.' | Out-Null
         [pscustomobject]@{Reviews=@($reviews);ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
@@ -286,15 +294,14 @@ function Invoke-SfsuCaptureReview {
 }
 
 function Set-SfsuCaptureLocations {
-    param($Review,[string]$CloudText,[string]$BrowserText,[bool]$Confirmed)
-    if (-not $Confirmed) { throw 'Confirm that you reviewed cloud locations and added missing roots before capture.' }
-    $cloud=@($CloudText -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { Expand-SfsuProfileLocation $_ $Review.Profile -CloudRoot })
-    $browsers=foreach ($line in @($BrowserText -split '\r?\n' | Where-Object { $_.Trim() })) {
-        $parts=$line -split '\|',2
-        if ($parts.Count -ne 2 -or $parts[0].Trim() -notin @('Edge','Chrome','Firefox')) { throw 'Enter custom browser folders as Edge|C:\Path, Chrome|C:\Path or Firefox|C:\Path, one per line.' }
-        [pscustomobject]@{Browser=$parts[0].Trim();Path=(Expand-SfsuProfileLocation $parts[1].Trim() $Review.Profile)}
-    }
-    $Review.AdditionalCloudRoots=$cloud; $Review.AdditionalBrowserRoots=@($browsers); $Review.Reviewed=$true
+    param($Review,[string[]]$IncludedFolders=@(),[string[]]$ExcludedFolders=@())
+    # Validate the entire selection before changing the review. Clicking the
+    # dialog's primary action accepts it; there is no separate checkbox gate.
+    $included=@($IncludedFolders | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $Review.Profile -Include -MustExist } | Sort-Object -Unique)
+    $excluded=@($ExcludedFolders | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $Review.Profile -MustExist } | Sort-Object -Unique)
+    $Review | Add-Member NoteProperty AdditionalInclusions $included -Force
+    $Review | Add-Member NoteProperty AdditionalExclusions $excluded -Force
+    $Review.Reviewed=$true
     $Review
 }
 
@@ -353,7 +360,7 @@ function Invoke-SfsuCapture {
                 }
                 $other=@($allProfiles | Where-Object { $_.SID -ne $review.Profile.ProfileSid -and -not $_.Special } | ForEach-Object LocalPath)
                 $current.Manifest.Engine.Policy=New-SfsuMigrationPolicy -Path (Join-Path $policy 'SfsuPolicy.xml') -Review $review -PackageRoot $PackageRoot -OtherProfiles $other
-                Write-SfsuLogEvent -Run $run -StepId capture -Message 'Cloud roots/caches and exact native exclusions were reviewed.' -Details (ConvertTo-Json $current.Manifest.Engine.Policy -Depth 8)
+                Write-SfsuLogEvent -Run $run -StepId capture -Message 'Included and excluded folders were reviewed.' -Details (ConvertTo-Json $current.Manifest.Engine.Policy -Depth 8)
                 $prefix='p'+$index
                 $config=Join-Path $policy 'Config.xml'
                 $genlog=Get-SfsuRawLogPath $run ($prefix+'-config.log')

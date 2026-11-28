@@ -482,21 +482,20 @@ function Show-SfsuManualIdentity {
     if ($profile.AccountType -eq 'Local') { $idLabel.Text='Local Account'; $id.Text=$profile.AccountName; $id.ReadOnly=$true; $id.TabStop=$false; $id.AccessibleName='Local account name' }
     $nameLabel=New-Object Windows.Forms.Label; $nameLabel.Text='&Display name'; $nameLabel.SetBounds(18,115,105,25); $dialog.Controls.Add($nameLabel)
     $name=New-Object Windows.Forms.TextBox; $name.Text=$profile.DisplayName; $name.SetBounds(128,111,375,28); $dialog.Controls.Add($name)
-    $confirm=New-Object Windows.Forms.CheckBox; $confirm.Text='I confirm this ID/account and display name belong to the selected profile.'; $confirm.SetBounds(18,163,490,43); $dialog.Controls.Add($confirm)
     $ok=New-SfsuButton $dialog 'Assign Display Name' 165 175 229
     $cancel=New-SfsuButton $dialog 'Cancel' 355 148 229; $cancel.DialogResult='Cancel'
     $dialog.CancelButton=$cancel; $dialog.AcceptButton=$ok
-    $name.AccessibleName='Display name'; $confirm.AccessibleName='Confirm the ID/account and display name belong to this profile'; $ok.Name='PrimaryAction'
+    $name.AccessibleName='Display name'; $ok.Name='PrimaryAction'
     Initialize-SfsuDialogLayout $dialog @(
         @{Control=$hint;Kind='Label';Lines=2},@{Control=$idLabel;Kind='Label';Lines=1},@{Control=$id;Kind='Input'},
-        @{Control=$nameLabel;Kind='Label';Lines=1},@{Control=$name;Kind='Input'},@{Control=$confirm;Kind='Input'}
+        @{Control=$nameLabel;Kind='Label';Lines=1},@{Control=$name;Kind='Input'}
     ) @($cancel,$ok)
     $dialog.Add_Shown({[void]$name.Focus()}.GetNewClosure())
     Register-SfsuThemedDialog $dialog
     $ok.Add_Click({
         try {
             $manualId=''; if ($profile.AccountType -eq 'Domain') { $manualId=$id.Text }
-            Set-SfsuManualIdentity -Profile $profile -SfsuId $manualId -DisplayName $name.Text -Confirmed:$confirm.Checked | Out-Null
+            Set-SfsuManualIdentity -Profile $profile -SfsuId $manualId -DisplayName $name.Text -Confirmed | Out-Null
             $dialog.DialogResult='OK'; $dialog.Close()
         } catch { [void][Windows.Forms.MessageBox]::Show($dialog,$_.Exception.Message,'Check identity') }
     }.GetNewClosure())
@@ -835,7 +834,23 @@ $form.Add_FormClosing({
         Request-SfsuUiCancellation $true
     }
 })
-if (-not $BuildUiOnly) { $form.WindowState='Maximized'; $form.Add_Shown({ Start-SfsuInitialUi }) }
+if (-not $BuildUiOnly) {
+    $form.WindowState='Maximized'
+    $form.Add_Shown({
+        Start-SfsuInitialUi
+        # Queue activation after first-show processing and any startup dialog.
+        # Raise once, then restore normal stacking so other apps stay usable.
+        [void]$form.BeginInvoke([Action]{
+            if ($form.IsDisposed -or -not $form.Visible) { return }
+            $wasTopMost=$form.TopMost
+            try {
+                $form.TopMost=$true
+                $form.BringToFront()
+                $form.Activate()
+            } finally { $form.TopMost=$wasTopMost }
+        })
+    })
+}
 $form.Add_Disposed({
     if ($null -ne $script:SfsuUi.ProgressWindow -and -not $script:SfsuUi.ProgressWindow.IsDisposed) { $script:SfsuUi.ProgressWindow.Tag.Running=$false; $script:SfsuUi.ProgressWindow.Dispose() }
     Clear-SfsuRestorePasswords $script:SfsuUi.ActiveRestorePlans

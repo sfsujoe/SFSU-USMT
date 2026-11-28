@@ -76,9 +76,7 @@ function Initialize-SfsuSignInAssets {
 }
 
 function Read-SfsuWindowsCredential([string]$SharePath) {
-    $purpose='Sign in to Active Directory'
-    if ($SharePath) { $purpose='Connect to '+$SharePath+' and sign in to Active Directory' }
-    $native=[Sfsu.SignIn.Native]::Prompt($purpose+". Use your university UPN (account@"+$script:IdentityPolicy.DefaultLoginSuffix+"). Cancel continues without AD only if toolkit access is already available.")
+    $native=[Sfsu.SignIn.Native]::Prompt('Sign in to Active Directory. Use your P account.')
     if ($null -eq $native) { return $null }
     try {
         $login=ConvertTo-SfsuLogin $native.UserName

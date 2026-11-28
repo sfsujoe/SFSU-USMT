@@ -88,12 +88,28 @@ $userArgs=@(& $module { Get-SfsuUserArguments 'S-1-5-21-11-22-33-1001' })
 Assert-True ($userArgs.Count -eq 3 -and $userArgs[0] -ceq '/ue:*' -and $userArgs[1] -ceq '/ui:S-1-5-21-11-22-33-1001' -and $userArgs[2] -ceq '/ui:S-1-5-21-11-22-33-1001_Classes') 'Exact SID and Classes filters avoid another RID with a matching prefix.'
 Assert-Throws { & $module { Get-SfsuUserArguments '*' } } 'exact source' 'Wildcard user selection is refused.'
 $badReview=New-Review $local; $badReview.Reviewed=$false
-Assert-Throws { New-SfsuMigrationPolicy (Join-Path $root 'bad.xml') $badReview $root } 'Review cloud' 'Unreviewed cloud locations block policy generation.'
-Assert-Throws { Set-SfsuCaptureLocations $badReview 'C:\' '' $true } 'whole volume' 'Whole-volume exclusions are refused.'
-Assert-Throws { Set-SfsuCaptureLocations $badReview '' 'Unknown|C:\data' $true } 'Edge' 'Unknown browser identifiers are refused.'
-Assert-Throws { Set-SfsuCaptureLocations $badReview '' '' $false } 'Confirm' 'Cloud review cannot be skipped.'
-Set-SfsuCaptureLocations $badReview 'D:\Cloud & Files' 'Chrome|D:\Browser Profiles' $true | Out-Null
-Assert-True ($badReview.Reviewed -and $badReview.AdditionalCloudRoots.Count -eq 1 -and $badReview.AdditionalBrowserRoots[0].Browser -eq 'Chrome') 'Per-profile custom cloud/browser paths retain exact literal locations.'
+Assert-Throws { New-SfsuMigrationPolicy (Join-Path $root 'bad.xml') $badReview $root } 'Review included' 'Unaccepted folder review still blocks policy generation.'
+Assert-Throws { Set-SfsuCaptureLocations $badReview -ExcludedFolders @('C:\') } 'whole volume' 'Whole-volume exclusions are refused.'
+Assert-Throws { Set-SfsuCaptureLocations $badReview -IncludedFolders @('relative\folder') } 'relative' 'Relative folder selections are refused.'
+Assert-Throws { Set-SfsuCaptureLocations $badReview -IncludedFolders @('C:\%USERNAME%') } 'literal folder' 'Picker paths cannot be reinterpreted using employee environment variables.'
+Assert-Throws { Set-SfsuCaptureLocations $badReview -ExcludedFolders @($local.ProfilePath) } 'entire employee profile' 'Excluding the entire selected employee is refused.'
+$shared=Join-Path $root 'Shared & Files'; $extra=Join-Path $local.ProfilePath 'Extra'; $omitted=Join-Path $shared 'Omitted'
+foreach ($path in @($shared,$extra,$omitted)) { [void][IO.Directory]::CreateDirectory($path) }
+Assert-Throws { Set-SfsuCaptureLocations $badReview -IncludedFolders @($shared,(Join-Path $root 'missing')) } 'unavailable' 'A missing additional folder blocks the whole selection.'
+Assert-True (-not $badReview.Reviewed -and -not $badReview.PSObject.Properties['AdditionalInclusions']) 'Invalid selections leave the original review untouched.'
+Set-SfsuCaptureLocations $badReview -IncludedFolders @($shared,$shared.ToUpperInvariant(),$extra) -ExcludedFolders @($omitted) | Out-Null
+Assert-True ($badReview.Reviewed -and $badReview.AdditionalInclusions.Count -eq 2 -and $badReview.AdditionalExclusions.Count -eq 1) 'General directory selections are deduplicated and accepted without an extra confirmation flag.'
+$customPolicy=New-SfsuMigrationPolicy (Join-Path $root 'custom.xml') $badReview (Join-Path $root 'Toolkit') @($domain.ProfilePath)
+[xml]$customXml=[IO.File]::ReadAllText((Join-Path $root 'custom.xml'))
+$userIncludes=@($customXml.SelectNodes('//component[@context="User"]//include/objectSet/pattern') | ForEach-Object InnerText)
+$systemIncludes=@($customXml.SelectNodes('//component[@context="System"]//include/objectSet/pattern') | ForEach-Object InnerText)
+Assert-True ($userIncludes -contains '%CSIDL_PROFILE%\Extra [*]' -and $userIncludes -contains '%CSIDL_PROFILE%\Extra\* [*]') 'In-profile inclusions cover direct files/subfolders using destination-profile relocation.'
+Assert-True ($systemIncludes -contains ($shared+' [*]') -and $systemIncludes -contains ($shared+'\* [*]') -and $userIncludes -notcontains ($shared+' [*]')) 'Outside-profile inclusions cover direct files/subfolders exactly once in System context.'
+Assert-True (@($customXml.SelectNodes('//unconditionalExclude/objectSet/pattern') | Where-Object InnerText -eq ($omitted+'\* [*]')).Count -eq 2) 'Added exclusions remain unconditional in both contexts even inside an included folder.'
+Assert-True ($customPolicy.AdditionalInclusions.Count -eq 2 -and $customPolicy.AdditionalExclusions -contains $omitted -and $customPolicy.Version -eq '2026.11.26.1') 'Versioned policy evidence retains the exact added inclusion/exclusion folders.'
+$folderList=Get-SfsuCaptureFolderPolicy $badReview (Join-Path $root 'Toolkit') @($domain.ProfilePath)
+Assert-True ($folderList.DisplayExcludedFolders -contains $omitted -and $folderList.DisplayExcludedFolders -contains $domain.ProfilePath -and $folderList.DisplayExcludedFolders -contains (Join-Path $root 'Toolkit') -and $folderList.DisplayExcludedFolders -contains (Join-Path $local.ProfilePath 'AppData\Local\Temp')) 'The displayed exclusion model includes added folders, other profiles, toolkit and resolved temporary directories.'
+Set-SfsuCaptureLocations $reviews[0] -IncludedFolders @($shared,$extra) -ExcludedFolders @($omitted) | Out-Null
 
 $captureControl=[hashtable]::Synchronized(@{CancelRequested=$false;Message='';Percent=-1})
 $capture=Invoke-SfsuCapture -PackageRoot $root -Reviews $reviews -Control $captureControl
