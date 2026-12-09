@@ -31,8 +31,16 @@ $reviews=@((New-Review $local),(New-Review $domain))
     $script:FixtureRoot=$root; $script:Sources=$profiles; $script:Calls=New-Object Collections.Generic.List[object]
     $script:Destinations=@(); $script:Accounts=@{}; $script:Mutations=New-Object Collections.Generic.List[string]
     $script:FailName=''; $script:CancelOnCapture=$false; $script:WarnCapture=$false; $script:WarnRestore=$false; $script:WarningExitCode=0; $script:CollideName=''; $script:AccountFailure=$false; $script:EmptyFileList=$false
-    function script:Assert-SfsuMigrationHost([string]$Operation) { [pscustomobject]@{Build=26100;ProductType=1;Version='10.0.26100';Architecture='amd64';Computer='Synthetic'} }
-    function script:Get-SfsuToolset([string]$PackageRoot,[string]$Architecture) { [pscustomobject]@{Directory=(Join-Path $script:FixtureRoot 'Toolset');Architecture='amd64';Version='10.0.26100.9457';Files=@()} }
+    $script:ToolsetRequests=New-Object Collections.Generic.List[object]
+    function script:Assert-SfsuMigrationHost([string]$Operation) {
+        $build=26100; if ($Operation -eq 'Backup') { $build=19045 }
+        [pscustomobject]@{Build=$build;ProductType=1;Version=('10.0.'+$build);Architecture='amd64';Computer='Synthetic'}
+    }
+    function script:Get-SfsuToolset([string]$PackageRoot,[string]$Architecture,[string]$Operation,[int]$Build) {
+        $script:ToolsetRequests.Add([pscustomobject]@{Operation=$Operation;Build=$Build;Architecture=$Architecture})
+        $version='10.0.26100.9457'; if ($Operation -eq 'Backup') { $version='10.0.19041.5856' }
+        [pscustomobject]@{Directory=(Join-Path $script:FixtureRoot 'Toolset');Architecture=$Architecture;Version=$version;Files=@()}
+    }
     function script:Get-CimInstance { param($ClassName); $script:Sources | ForEach-Object { [pscustomobject]@{SID=$_.ProfileSid;LocalPath=$_.ProfilePath;Loaded=$_.Loaded;Special=$false} } }
     function script:Get-SfsuDestinationProfiles { $script:Destinations }
     function script:Get-SfsuDestinationProfileRoot { Join-Path $script:FixtureRoot 'Destination' }
@@ -118,6 +126,9 @@ Assert-True ($captureControl.ProgressSnapshot.Outcome -eq 'Completed' -and $capt
 $catalog=@(Get-SfsuBackupCatalog $root)
 Assert-True ($catalog.Count -eq 2 -and @($catalog | Where-Object Status -eq 'Captured - store verified').Count -eq 2) 'Verified native captures have a readable store-verification status in the catalog.'
 $manifest=(Read-SfsuBackupManifest $capture.Paths[0]).Data
+Assert-True ($manifest.Engine.ToolVersion -eq '10.0.19041.5856' -and $manifest.Engine.SourceOS -eq '10.0.19045') 'Windows 10 capture retains its own native build and source OS evidence.'
+$request=& $module { $script:ToolsetRequests[0] }
+Assert-True ($request.Operation -eq 'Backup' -and $request.Build -eq 19045 -and $request.Architecture -eq 'amd64') 'Capture requests tools using the actual host build, operation and native architecture.'
 Assert-True ($manifest.SchemaVersion -eq 4 -and $manifest.HasMigrationData -and $manifest.Engine.VerifyExitCode -eq 0 -and -not $manifest.Engine.EfsDecryptionVerified) 'Metadata records structural verification without inventing EFS decryption evidence.'
 Assert-True ($manifest.Engine.Inclusion.Confirmed -and $manifest.Engine.Inclusion.ProfileFileCount -eq 1 -and $manifest.Engine.Inclusion.SourceSid -eq $local.ProfileSid) 'Positive selected-profile file evidence is saved separately from store integrity.'
 $calls=@(& $module { $script:Calls.ToArray() })
@@ -163,6 +174,9 @@ Assert-True ($blocked.Outcome -eq 'Failed' -and (& $module { $script:Mutations.C
 $restoreControl=[hashtable]::Synchronized(@{CancelRequested=$false;Message='';Percent=-1})
 $restore=Invoke-SfsuRestore -PackageRoot $root -Backups $plans -Control $restoreControl
 Assert-True ($restore.Outcome -eq 'Completed' -and $restore.Errors.Count -eq 0) 'Clean synthetic mixed local/domain restore completes without routine acceptance warnings.'
+$request=& $module { $script:ToolsetRequests[$script:ToolsetRequests.Count-1] }
+Assert-True ($request.Operation -eq 'Restore' -and $request.Build -eq 26100) 'Restore selects tools for the Windows 11 host rather than the saved Windows 10 capture version.'
+Assert-True ((Read-SfsuBackupManifest $capture.Paths[0]).Data.Engine.ToolVersion -eq '10.0.19041.5856') 'A different restore build does not rewrite the saved capture version.'
 Assert-True ($restoreControl.ProgressSnapshot.Outcome -eq 'Completed' -and $restoreControl.ProgressSnapshot.OverallPercent -eq 100) 'Restore reaches 100 only after account finalization and report handling.'
 $calls=@(& $module { $script:Calls.ToArray() })
 $loads=@($calls | Where-Object Name -eq 'loadstate.exe')
@@ -170,6 +184,10 @@ Assert-True ($loads.Count -eq 2 -and @($loads | Where-Object { $_.Arguments -mat
 Assert-True (@($loads.Arguments | Where-Object { $_ -match '^/(lac|lae|md)(:|$)' -or $_.Contains('Harbor-only-Password') }).Count -eq 0) 'No password, /lac, /lae or different-domain mapping enters LoadState arguments.'
 Assert-True ((& $module { $script:Accounts['LocalOne'].Enabled }) -and -not (& $module { $script:Accounts['LocalOne'].Administrator })) 'Per-account enabled and standard-user choices are applied after restoration.'
 $events=[IO.File]::ReadAllText((Join-Path $restore.RunDirectory 'events.jsonl'))
+Assert-True ($events.Contains('CaptureToolVersion') -and $events.Contains('10.0.19041.5856') -and $events.Contains('RestoreToolVersion') -and $events.Contains('10.0.26100.9457')) 'Cross-build restore is allowed and journals capture/restore versions separately.'
+$localLoad=@($loads | Where-Object { $_.Arguments -match '^/mu:' })[0]
+$restoreRules=@($localLoad.Arguments | Where-Object { $_ -match '^/(i|config):' })
+Assert-True ($restoreRules.Count -eq 4 -and @($restoreRules | Where-Object { -not $_.Contains($localPlan.PolicyDirectory) }).Count -eq 0) 'Cross-build restore keeps the exact saved policy directory instead of using replacement toolset XML.'
 Assert-True (-not $events.Contains('Harbor-only-Password!29') -and $events.Contains('Enabled=True; Administrators member=False')) 'Reports record final account choices while excluding the password.'
 Assert-True (-not $events.Contains('EFS-file decryption') -and -not $events.Contains('"Severity":"WARNING"')) 'Clean results have no unconditional EFS/sign-in acceptance warnings.'
 Assert-True ($events.Contains('DisabledAccountCreated') -and $events.Contains('S-1-5-21-44-55-66-1001') -and $events.Contains('ProfileRegistrationConfirmed')) 'Destination SIDs and per-profile stages are durable in the run journal.'

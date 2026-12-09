@@ -4,9 +4,27 @@ The engine is connected to the GUI for controlled validation. Synthetic tests es
 
 ## Prerequisites and package
 
-Keep the complete App/Scripts set, including Sfsu.Engine.psm1, Sfsu.Engine.Native.cs, Sfsu.Policy.psm1, Sfsu.Migration.Ui.ps1, Sfsu.Launch.psm1 and the Sfsu.Progress.psm1 / Sfsu.Progress.Ui.ps1 / Sfsu.Progress.Native.cs trio. Close and restart the app after updates so compiled helpers reload. Separately supply the Microsoft ADK payload in App/User State Migration Tool/amd64 and arm64, including core DLLs, MigApp.xml, MigDocs.xml, MigXML.xsd, DLManifests and ReplacementManifests. Vendor files remain Git-ignored and are never edited. Runtime checks enforce PE architecture, matching executable versions and valid Microsoft signatures. Tool hashes/versions are recorded.
+Keep the complete App/Scripts set, including Sfsu.Engine.psm1, Sfsu.Engine.Native.cs, Sfsu.Policy.psm1, Sfsu.Migration.Ui.ps1, Sfsu.Launch.psm1 and the Sfsu.Progress.psm1 / Sfsu.Progress.Ui.ps1 / Sfsu.Progress.Native.cs trio. Close and restart the app after updates so compiled helpers reload. Separately supply complete Microsoft ADK toolsets in `App/User State Migration Tool/Windows10/<architecture>` and `App/User State Migration Tool/Windows11/<architecture>`, with amd64/arm64 vendor folders, core DLLs, MigApp.xml, MigDocs.xml, MigXML.xsd, DLManifests and ReplacementManifests. Preserve any other vendor subfolders. Vendor files remain Git-ignored and their contents are never edited. Runtime checks enforce PE architecture, matching executable versions within each toolset and valid executable Microsoft signatures. Tool hashes/versions are recorded.
 
-GUI launch requests elevation before AD sign-in. Migration also checks elevation and enables the process's existing backup, restore, security, ownership and debug privileges; missing rights stop the operation. No account rights or saved policies are granted/changed. Capture requires Windows 10 or later, restore Windows 11; Server/x86 are rejected. Native x64/ARM64 tools follow the OS architecture. Restore requires the same executable build as capture. Actual OS/build/architecture transitions and language/application compatibility remain acceptance tests.
+GUI launch requests elevation before AD sign-in. Migration also checks elevation and enables the process's existing backup, restore, security, ownership and debug privileges; missing rights stop the operation. No account rights or saved policies are granted/changed. Capture requires Windows 10 or later, restore Windows 11; Server/x86 are rejected. Native x64/ARM64 tools follow the OS architecture. Actual OS/build/architecture transitions and language/application compatibility remain acceptance tests.
+
+### Automatic native toolset selection
+
+The single sfsu-usmt.cmd launcher and existing Backup/Restore interface remain. Selection uses the operation, actual Windows build (both OS families report version 10.0) and native architecture:
+
+| Operation | Host | Vendor folder |
+| --- | --- | --- |
+| Backup | Windows 10, build below 22000 | App/User State Migration Tool/Windows10/amd64 or arm64 |
+| Backup | Windows 11, build 22000 or later | App/User State Migration Tool/Windows11/amd64 or arm64 |
+| Restore | Windows 11 | App/User State Migration Tool/Windows11/amd64 or arm64 |
+
+Configuration, estimation, capture and post-capture UsmtUtils verification all use the selected source toolset. Pre-restore UsmtUtils verification and LoadState use the selected destination toolset. Missing selected folders stop with their expected path; there is no fallback to another OS family or the obsolete flat layout. Each vendor toolset stays intact; do not replace individual executables across builds.
+
+The app-added exact capture/restore build-equality restriction has been removed. Restore still validates saved policy hashes and passes the captured XML files, rather than substituting the destination package's MigApp/MigDocs. Journals record the selected tool path/version and each backup's capture version alongside the restore version. Historical backup metadata and captured rules are not rewritten. Native store compatibility, verification and result handling remain authoritative; removing this equality check does not certify every cross-build pairing.
+
+Local inspected payloads on December 6, 2026 contain Windows 10 executable build 10.0.19041.5856 and Windows 11 build 10.0.26100.9457. Windows 10 ADK version 2004 (republished May 2025) covers Windows 10 2004 and later; earlier Windows 10 source releases still require compatibility validation. Package inspection/schema tests are not a native capture/restore test. Follow [Microsoft's OS-matched USMT guidance](https://learn.microsoft.com/en-us/windows-hardware/get-started/adk-install#choose-the-right-adk-for-your-scenario) and [capture/restore XML and verification guidance](https://learn.microsoft.com/en-us/windows/deployment/usmt/getting-started-with-the-user-state-migration-tool).
+
+For existing packages, close the app, update Sfsu.Engine.psm1 and supply both complete OS-family folders together, then restart. Relocate former App/User State Migration Tool/amd64 and arm64 folders under Windows11 without mixing their contents with Windows10. Preserve Backups, Logs and App/Settings. The launcher is unchanged.
 
 ## Capture and policy
 

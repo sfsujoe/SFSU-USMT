@@ -60,13 +60,15 @@ $review | Add-Member NoteProperty AdditionalInclusions @($inside,$outside)
 $review | Add-Member NoteProperty AdditionalExclusions @($excluded)
 $policyPath=Join-Path $root 'policy.xml'
 New-SfsuMigrationPolicy -Path $policyPath -Review $review -PackageRoot $repository | Out-Null
-$xsd=Join-Path $repository 'App/User State Migration Tool/amd64/MigXML.xsd'
-if (Test-Path -LiteralPath $xsd) {
-    $settings=New-Object Xml.XmlReaderSettings; $settings.DtdProcessing='Prohibit'; $settings.XmlResolver=$null; $settings.ValidationType='Schema'
-    [void]$settings.Schemas.Add('',$xsd)
-    $reader=[Xml.XmlReader]::Create($policyPath,$settings)
-    try { while ($reader.Read()) { } } finally { $reader.Dispose() }
-    Assert-True $true 'Generated campus migration XML, including generic folder inclusions/exclusions, passes the supplied Microsoft MigXML schema.'
-} else { Write-Output 'SKIP: vendor MigXML.xsd is absent; XML schema check requires the separately supplied payload.' }
+foreach ($family in @('Windows10','Windows11')) {
+    $xsd=Join-Path $repository ('App/User State Migration Tool/'+$family+'/amd64/MigXML.xsd')
+    if (Test-Path -LiteralPath $xsd) {
+        $settings=New-Object Xml.XmlReaderSettings; $settings.DtdProcessing='Prohibit'; $settings.XmlResolver=$null; $settings.ValidationType='Schema'
+        [void]$settings.Schemas.Add('',$xsd)
+        $reader=[Xml.XmlReader]::Create($policyPath,$settings)
+        try { while ($reader.Read()) { } } finally { $reader.Dispose() }
+        Assert-True $true ('Generated campus migration XML, including generic folder inclusions/exclusions, passes the supplied '+$family+' Microsoft MigXML schema.')
+    } else { Write-Output ('SKIP: '+$family+' vendor MigXML.xsd is absent; XML schema check requires the separately supplied payload.') }
+}
 Write-Output ("PASS: $script:Assertions native-engine assertions on PowerShell "+$PSVersionTable.PSVersion)
 Write-Output ('Validation artifacts: '+$root)

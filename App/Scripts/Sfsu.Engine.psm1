@@ -39,9 +39,22 @@ function Get-SfsuExecutableVersion([string]$Path) {
     '{0}.{1}.{2}.{3}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart
 }
 
-function Get-SfsuToolset([string]$PackageRoot,[string]$Architecture) {
+function Get-SfsuToolsetDirectory([string]$PackageRoot,[string]$Architecture,[string]$Operation,[int]$Build) {
     if ($Architecture -notin @('amd64','arm64')) { throw 'Unsupported native architecture.' }
-    $directory=Join-Path $PackageRoot ('App/User State Migration Tool/'+$Architecture)
+    if ($Operation -notin @('Backup','Restore')) { throw 'A Backup or Restore operation is required to select USMT.' }
+    if ($Build -lt 10240 -or ($Operation -eq 'Restore' -and $Build -lt 22000)) { throw 'Capture requires Windows 10 or later; restore requires Windows 11.' }
+    # Both Windows 10 and 11 report major/minor version 10.0. Choose the
+    # complete host-appropriate package by build, never by the saved store version.
+    $family='Windows11'; if ($Build -lt 22000) { $family='Windows10' }
+    $directory=Join-Path $PackageRoot ('App/User State Migration Tool/'+$family+'/'+$Architecture)
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        throw ('The required '+$family+' USMT toolset is missing. Supply the complete Microsoft ADK '+$Architecture+' folder at: '+$directory)
+    }
+    $directory
+}
+
+function Get-SfsuToolset([string]$PackageRoot,[string]$Architecture,[string]$Operation,[int]$Build) {
+    $directory=Get-SfsuToolsetDirectory $PackageRoot $Architecture $Operation $Build
     [void](Assert-SfsuSafePath $directory)
     $files=New-Object Collections.Generic.List[object]
     $version=''; $machine=0x8664; if ($Architecture -eq 'arm64') { $machine=0xaa64 }
@@ -333,7 +346,8 @@ function Invoke-SfsuCapture {
     try {
         Initialize-SfsuWorkflowProgress $Control Backup @($Reviews | ForEach-Object { [string]$_.Profile.DisplayName })
         Start-SfsuLogStep $run preflight
-        $hostInfo=Assert-SfsuMigrationHost Backup; $tools=Get-SfsuToolset $PackageRoot $hostInfo.Architecture
+        $hostInfo=Assert-SfsuMigrationHost Backup; $tools=Get-SfsuToolset $PackageRoot $hostInfo.Architecture Backup $hostInfo.Build
+        Write-SfsuLogEvent -Run $run -StepId preflight -Message 'Selected native USMT toolset.' -Details (ConvertTo-Json @{Operation='Backup';HostBuild=$hostInfo.Build;Architecture=$tools.Architecture;ToolDirectory=$tools.Directory;ToolVersion=$tools.Version} -Compress)
         $selected=@{}
         foreach ($review in $Reviews) {
             Test-SfsuMigrationCancellation $Control; Assert-SfsuCaptureProfile $review.Profile
@@ -555,7 +569,8 @@ function Invoke-SfsuRestore {
     $hasWarnings=$false
     try {
         Start-SfsuLogStep $run preflight; Test-SfsuMigrationCancellation $Control
-        $hostInfo=Assert-SfsuMigrationHost Restore; $tools=Get-SfsuToolset $PackageRoot $hostInfo.Architecture
+        $hostInfo=Assert-SfsuMigrationHost Restore; $tools=Get-SfsuToolset $PackageRoot $hostInfo.Architecture Restore $hostInfo.Build
+        Write-SfsuLogEvent -Run $run -StepId preflight -Message 'Selected native USMT toolset.' -Details (ConvertTo-Json @{Operation='Restore';HostBuild=$hostInfo.Build;Architecture=$tools.Architecture;ToolDirectory=$tools.Directory;ToolVersion=$tools.Version} -Compress)
         $plans=@(Get-SfsuRestorePlans -PackageRoot $PackageRoot -Backups $Backups -RequireOptions)
         $sizes=@(foreach ($plan in $plans) {
             $size=0.0
@@ -563,7 +578,9 @@ function Invoke-SfsuRestore {
             $size
         })
         Initialize-SfsuWorkflowProgress $Control Restore @($plans | ForEach-Object { [string]$_.DisplayName }) $sizes
-        foreach ($plan in $plans) { if ($plan.Manifest.Engine.ToolVersion -ne $tools.Version) { throw 'Use the same USMT build as capture; install the matching architecture payload before restore.' } }
+        foreach ($plan in $plans) {
+            Write-SfsuLogEvent -Run $run -StepId preflight -Message 'Capture and restore USMT versions recorded.' -Details (ConvertTo-Json @{BackupPath=$plan.Path;CaptureToolVersion=$plan.Manifest.Engine.ToolVersion;RestoreToolVersion=$tools.Version;RestoreArchitecture=$tools.Architecture} -Compress)
+        }
         Complete-SfsuLogStep $run preflight Passed 'All selected targets and supplied account options passed. No account/data changes have occurred.'
         $active='verify'; Start-SfsuLogStep $run verify; $index=0
         # Hold every store and captured rule read-only from verification through
