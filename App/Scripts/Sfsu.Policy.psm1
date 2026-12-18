@@ -52,6 +52,24 @@ function Expand-SfsuProfileLocation([string]$Value,$Profile,[switch]$CloudRoot,[
     $full
 }
 
+function Invoke-SfsuPolicyRegExe([string[]]$Arguments) {
+    $reg=Join-Path $env:SystemRoot 'System32\reg.exe'
+    $quoted=@($Arguments | ForEach-Object { if ($_ -match '\s') { '"'+$_+'"' } else { $_ } })
+    $process=Start-Process -FilePath $reg -ArgumentList $quoted -WindowStyle Hidden -PassThru
+    if (-not $process.WaitForExit(60000)) { try { $process.Kill() } catch {};throw 'reg.exe did not finish within one minute.' }
+    $process.ExitCode
+}
+
+function Dismount-SfsuPolicyHive([string]$Mount) {
+    # Every handle into the hive must be closed before it can unload.
+    [GC]::Collect();[GC]::WaitForPendingFinalizers()
+    for ($attempt=0;$attempt -lt 5;$attempt++) {
+        try { if ((Invoke-SfsuPolicyRegExe @('unload',('HKU\'+$Mount))) -eq 0) { return $true } } catch {}
+        Start-Sleep -Milliseconds 500
+    }
+    $false
+}
+
 function Get-SfsuLocationReview($Profile) {
     $roots=New-Object Collections.Generic.List[object]
     $browsers=New-Object Collections.Generic.List[object]
@@ -73,7 +91,7 @@ function Get-SfsuLocationReview($Profile) {
     }
     $pathVariables=@{}
     $Profile | Add-Member NoteProperty PathVariables $pathVariables -Force
-    $hive=$null
+    $hive=$null;$mount=''
     try {
         $hive=[Microsoft.Win32.Registry]::Users.OpenSubKey($Profile.ProfileSid)
         if ($null -eq $hive) {
@@ -81,7 +99,14 @@ function Get-SfsuLocationReview($Profile) {
             # Reject a linked hive/ancestor without requiring source file-list access.
             $inspection=Get-Item -LiteralPath $hivePath -Force -ErrorAction Stop
             if ($inspection.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked user hive.' }
-            $hive=[Sfsu.Engine.Accounts]::OpenHive($hivePath)
+            # Temporary HKU mount (reg.exe load, as USMT does). RegLoadAppKey is
+            # not usable here: it requires one security descriptor for every key,
+            # which real NTUSER.DAT files do not have (Windows error 1009).
+            $mount='SFSU_POL_'+[guid]::NewGuid().ToString('N')
+            $code=Invoke-SfsuPolicyRegExe @('load',('HKU\'+$mount),$inspection.FullName)
+            if ($code -ne 0) { $mount='';throw ('reg.exe could not mount the signed-out profile hive (exit code '+$code+').') }
+            $hive=[Microsoft.Win32.Registry]::Users.OpenSubKey($mount)
+            if ($null -eq $hive) { throw 'The mounted profile hive could not be opened.' }
         }
         foreach ($environmentKey in @('Environment','Volatile Environment')) {
             $key=$hive.OpenSubKey($environmentKey)
@@ -112,8 +137,11 @@ function Get-SfsuLocationReview($Profile) {
                 } finally { $key.Dispose() } }
             }
         }
-    } catch { $issues.Add('The user registry could not be fully inspected. Review cloud roots, redirected folders and custom browser data locations manually.') }
-    finally { if ($hive) { $hive.Dispose() } }
+    } catch { $issues.Add('The user registry could not be fully inspected ('+$_.Exception.Message+'). Review cloud roots, redirected folders and custom browser data locations manually.') }
+    finally {
+        if ($hive) { $hive.Dispose() }
+        if ($mount -and -not (Dismount-SfsuPolicyHive $mount)) { $issues.Add('The temporary registry mount HKU\'+$mount+' could not be removed. Restart Windows before capturing this profile.') }
+    }
     # Defaults remain exclusions even when a provider is uninstalled. Provider
     # configs are inspected after the selected employee's variables are known.
     foreach ($relative in @('OneDrive','Box','Box Sync','Dropbox','iCloudDrive','iCloud Drive','Google Drive','AppData/Local/Box','AppData/Roaming/Box','AppData/Local/Dropbox','AppData/Roaming/Dropbox','AppData/Local/Google/DriveFS','AppData/Local/Microsoft/OneDrive')) {

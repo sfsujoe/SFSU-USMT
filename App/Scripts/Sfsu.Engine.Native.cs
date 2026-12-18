@@ -45,7 +45,9 @@ namespace Sfsu.Engine {
  public static class LocalPasswords {
   public const string Requirements="Use 12-256 characters and at least 3 categories: uppercase, lowercase, digits, special characters, or uncased Unicode letters. Do not include the account name or any part of the display name.";
   static readonly Regex Special=new Regex("[!\"#$%&'()*+,./:;<=>?@\\[\\]\\\\^_`{|}~\\-]",RegexOptions.CultureInvariant);
-  static readonly Regex NameParts=new Regex(@"[\s,.\-_#]+",RegexOptions.CultureInvariant);
+  // Windows complexity rules: display name is split on commas, periods, dashes, underscores, pound signs and whitespace;
+  // tokens shorter than 3 characters are ignored, and the account name is checked only when it is 3+ characters.
+  static readonly Regex NameParts=new Regex(@"[\s,.\-_#\u2010-\u2015]+",RegexOptions.CultureInvariant);
   static bool Contains(char[] candidate,string value) {
    if(String.IsNullOrEmpty(value) || value.Length>candidate.Length) return false;
    for(int start=0;start<=candidate.Length-value.Length;start++) {
@@ -73,9 +75,9 @@ namespace Sfsu.Engine {
     }
     if(count<12) return "Use at least 12 characters.";
     if((upper?1:0)+(lower?1:0)+(digit?1:0)+(special?1:0)+(uncased?1:0)<3) return "Use at least 3 character categories: uppercase, lowercase, digits, special characters, or uncased Unicode letters.";
-    if(Contains(candidate,accountName)) return "The password must not contain the account name (ignoring case).";
+    if(accountName!=null && accountName.Length>=3 && Contains(candidate,accountName)) return "The password must not contain the account name (ignoring case).";
     foreach(string part in NameParts.Split(displayName ?? "")) {
-     if(Contains(candidate,part)) return "The password must not contain a display-name part (ignoring case).";
+     if(part.Length>=3 && Contains(candidate,part)) return "The password must not contain a display-name part (ignoring case).";
     }
     return "";
    } finally { Array.Clear(candidate,0,candidate.Length); if(secret!=IntPtr.Zero) Marshal.ZeroFreeGlobalAllocUnicode(secret); }
