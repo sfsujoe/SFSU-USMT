@@ -166,7 +166,9 @@ Assert-True ($nativeText.Contains('out buffer,out size,ref save,1)') -and $nativ
 $nativeCall='$result=[Sfsu.SignIn.Native]::Connect($SharePath,$Credential.UserName,$Credential.Password)'
 if (-not $text.Contains($nativeCall)) { throw 'Explicit network API fixture seam missing.' }
 $fixtureText=$text.Replace($nativeCall,'$result=$script:NativeResult')
-$fixtureText=[regex]::Replace($fixtureText,'(?m)^    \$native=\[Sfsu.SignIn.Native\]::Prompt\([^\r\n]+\)\r?$','    $native=$script:PromptCandidate')
+$promptPattern='(?m)^\s+\[Sfsu.SignIn.Native\]::Prompt\([^\r\n]+\)\r?$'
+if ([regex]::Matches($fixtureText,$promptPattern).Count -ne 1) { throw 'Credential API fixture seam missing; no native prompt will be invoked.' }
+$fixtureText=[regex]::Replace($fixtureText,$promptPattern,'    $script:PromptCandidate')
 $apiPath=Join-Path $root 'ApiFixture.psm1'; [IO.File]::WriteAllText($apiPath,$fixtureText)
 $api=Import-Module $apiPath -Force -PassThru
 & $api { param($base) Import-Module (Join-Path $base 'Sfsu.Identity.psm1') -Force; $script:IdentityPolicy=Get-SfsuIdentityPolicy } $root

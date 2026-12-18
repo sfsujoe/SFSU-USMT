@@ -4,6 +4,31 @@ using System.Runtime.InteropServices;
 using System.Security;
 
 namespace Sfsu.SignIn {
+ public sealed class PromptFocus : IDisposable {
+  readonly IntPtr owner; readonly DateTime deadline;
+  System.Threading.Timer timer; int stopped,checking,attempted;
+  public bool Attempted { get { return System.Threading.Interlocked.CompareExchange(ref attempted,0,0)!=0; } }
+  public bool IsActive { get { return System.Threading.Interlocked.CompareExchange(ref stopped,0,0)==0; } }
+  public PromptFocus(IntPtr parent) : this(parent,10000) { }
+  internal PromptFocus(IntPtr parent,int milliseconds) {
+   if(parent==IntPtr.Zero) throw new ArgumentException("Credential activation requires an owner window.");
+   owner=parent; deadline=DateTime.UtcNow.AddMilliseconds(milliseconds);
+   // Native CredUI can block the calling thread in a brokered modal call.
+   // Poll on a managed timer thread, independent of that thread's message pump.
+   timer=new System.Threading.Timer(Check,null,50,50);
+   if(!IsActive) timer.Dispose();
+  }
+  void Check(object state) {
+   if(System.Threading.Interlocked.CompareExchange(ref checking,1,0)!=0) return;
+   try {
+    if(!IsActive) return;
+    if(DateTime.UtcNow>=deadline) { Dispose(); return; }
+    if(Native.FocusCredentialDialog(owner)) { System.Threading.Interlocked.Exchange(ref attempted,1); Dispose(); }
+   } catch { Dispose(); }
+   finally { System.Threading.Interlocked.Exchange(ref checking,0); }
+  }
+  public void Dispose() { System.Threading.Interlocked.Exchange(ref stopped,1); var current=timer; if(current!=null) current.Dispose(); }
+ }
  public sealed class Credential : IDisposable {
   public string UserName { get; private set; }
   public SecureString Password { get; private set; }
@@ -12,6 +37,34 @@ namespace Sfsu.SignIn {
   public void Dispose() { if(Password!=null) { Password.Dispose(); Password=null; } }
  }
  public static class Native {
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window,uint command);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+  [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr window);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr window);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32.dll")] static extern IntPtr SetActiveWindow(IntPtr window);
+  [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr window);
+  [DllImport("user32.dll")] static extern IntPtr GetFocus();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  public static bool FocusCredentialDialog(IntPtr owner) {
+   if(owner==IntPtr.Zero) return false;
+   IntPtr dialog=owner;
+   // Modal CredUI can be brokered. Follow only enabled popups owned by our
+   // temporary HWND; never select a window by title or another app's prompt.
+   for(int i=0;i<16;i++) { IntPtr next=GetWindow(dialog,6); if(next==IntPtr.Zero || next==dialog) break; dialog=next; }
+   if(dialog==owner || !IsWindowVisible(dialog) || !IsWindowEnabled(dialog)) return false;
+   IntPtr ancestor=dialog; bool owned=false;
+   for(int i=0;i<16 && ancestor!=IntPtr.Zero;i++) { ancestor=GetWindow(ancestor,4); if(ancestor==owner) { owned=true; break; } }
+   if(!owned) return false;
+   uint process; uint thread=GetWindowThreadProcessId(dialog,out process);
+   IntPtr focus=thread==GetCurrentThreadId() ? GetFocus() : IntPtr.Zero;
+   if(focus!=IntPtr.Zero && focus!=dialog && !IsChild(dialog,focus)) focus=IntPtr.Zero;
+   BringWindowToTop(dialog); SetForegroundWindow(dialog);
+   if(thread==GetCurrentThreadId()) { SetActiveWindow(dialog); if(focus!=IntPtr.Zero) SetFocus(focus); }
+   return true; // One attempt once the real popup exists, even if Windows denies foreground.
+  }
   [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
   struct UiInfo { public int Size; public IntPtr Parent; public string Message, Caption; public IntPtr Banner; }
   [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
@@ -50,12 +103,16 @@ namespace Sfsu.SignIn {
     secret.MakeReadOnly(); Credential result=new Credential(name,secret); secret=null; return result;
    } finally { if(secret!=null) secret.Dispose(); ClearFree(password,pb,false); ClearFree(domain,db,false); ClearFree(user,ub,false); }
   }
-  public static Credential Prompt(string message) {
-   UiInfo info=new UiInfo(); info.Size=Marshal.SizeOf(typeof(UiInfo)); info.Caption="SFSU USMT sign-in"; info.Message=message;
+  public static Credential Prompt(string message,IntPtr parent) {
+   if(parent==IntPtr.Zero) throw new ArgumentException("Windows credential sign-in requires an owner window.");
+   UiInfo info=new UiInfo(); info.Size=Marshal.SizeOf(typeof(UiInfo)); info.Parent=parent; info.Caption="SFSU USMT sign-in"; info.Message=message;
    uint package=0,size=0; IntPtr buffer=IntPtr.Zero; bool save=false;
    try {
     // Generic username/password credentials; no save checkbox or persistence.
-    int result=CredUIPromptForWindowsCredentialsW(ref info,0,ref package,IntPtr.Zero,0,out buffer,out size,ref save,1);
+    int result;
+    using(var focus=new PromptFocus(parent)) {
+     result=CredUIPromptForWindowsCredentialsW(ref info,0,ref package,IntPtr.Zero,0,out buffer,out size,ref save,1);
+    }
     if(result==1223) return null;
     if(result!=0) throw new Win32Exception(result,"Windows credential sign-in could not open (Windows error "+result+").");
     if(buffer==IntPtr.Zero || size==0 || size>1048576) throw new InvalidOperationException("Windows returned an invalid credential buffer.");

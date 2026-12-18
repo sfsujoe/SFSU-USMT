@@ -1,4 +1,4 @@
-# Loaded into the main UI scope. Passwords remain in SecureString objects only
+﻿# Loaded into the main UI scope. Passwords remain in SecureString objects only
 # for the active restore request and never enter saved plans or process arguments.
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Policy.psm1')
 function Initialize-SfsuAccountChoice($Choice) {
@@ -177,11 +177,71 @@ function Clear-SfsuRestorePasswords([object[]]$Plans) {
     }
 }
 
+function New-SfsuSignOutDialog([string]$Message) {
+    $dialog=New-Object Windows.Forms.Form; $dialog.Text='Sign out required'; $dialog.ClientSize=New-Object Drawing.Size(600,280)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font; $dialog.ControlBox=$false
+    $description=New-Object Windows.Forms.Label; $description.Text=$Message; $dialog.Controls.Add($description)
+    $ok=New-SfsuButton $dialog 'OK' 0 120; $ok.Name='PrimaryAction'; $ok.DialogResult='OK'
+    $dialog.AcceptButton=$ok; $dialog.CancelButton=$ok
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=5}) @($ok)
+    Register-SfsuThemedDialog $dialog; $dialog
+}
+
+function Show-SfsuSignOutRequired([string]$Message) {
+    $owner=$script:SfsuUi.Form
+    if ($script:SfsuUi.ProgressWindow -and -not $script:SfsuUi.ProgressWindow.IsDisposed -and $script:SfsuUi.ProgressWindow.Visible) { $owner=$script:SfsuUi.ProgressWindow }
+    $dialog=New-SfsuSignOutDialog $Message
+    try { [void]$dialog.ShowDialog($owner) } finally { $dialog.Dispose() }
+}
+
+function New-SfsuPrinterDialog($Review,[string]$Operation) {
+    $dialog=New-Object Windows.Forms.Form;$dialog.Text='Choose printers to '+$Operation.ToLowerInvariant();$dialog.ClientSize=New-Object Drawing.Size(900,580)
+    $dialog.StartPosition='CenterParent';$dialog.Font=$script:SfsuUi.Form.Font
+    $description=New-Object Windows.Forms.Label
+    $description.Text='Choose hardware printers for this computer. Software printers are excluded. Clear every selection to skip printers.'
+    if ($Operation -eq 'Restore') { $description.Text+=' After setup, print a Windows test page and confirm the page came out before handoff.' }
+    $dialog.Controls.Add($description)
+    $list=New-Object Windows.Forms.CheckedListBox;$list.CheckOnClick=$true;$list.HorizontalScrollbar=$true;$list.IntegralHeight=$false;$list.AccessibleName='Hardware printers to migrate';$dialog.Controls.Add($list)
+    $choices=@($Review.Printers | Where-Object { $_.Kind -notin @('Software','Connection') })
+    foreach ($printer in $choices) {
+        $label=$printer.Name+' | '+$printer.DriverName+' | '+$printer.PortName
+        if ($printer.Address) { $label+=' | '+$printer.Address }
+        if ($printer.Kind -eq 'Review') { $label+=' | Check device type' }
+        [void]$list.Items.Add($label,[bool]$printer.Selected)
+    }
+    $excluded=New-Object Windows.Forms.Label
+    $names=@($Review.Printers | Where-Object { $_.Kind -in @('Software','Connection') } | ForEach-Object Name)
+    $excluded.Text='Excluded: '+($names -join ', ');if (-not $names.Count) { $excluded.Text='' };$dialog.Controls.Add($excluded)
+    $errorLabel=New-Object Windows.Forms.Label;$errorLabel.Text=$Review.Error;Initialize-SfsuAccessibleStatus $errorLabel 'Alert';$dialog.Controls.Add($errorLabel)
+    $ok=New-SfsuButton $dialog 'Use this selection' 0 180;$ok.Name='PrimaryAction'
+    $cancel=New-SfsuButton $dialog ('Cancel '+$Operation.ToLowerInvariant()) 0 160;$cancel.DialogResult='Cancel'
+    $dialog.AcceptButton=$ok;$dialog.CancelButton=$cancel
+    $dialog.Tag=[pscustomobject]@{List=$list;Choices=$choices;Selection=@();Review=$Review}
+    $ok.Add_Click({
+        param($sender,$event)
+        $window=$sender.FindForm();$state=$window.Tag;$selected=@()
+        for ($i=0;$i -lt $state.Choices.Count;$i++) { if ($state.List.GetItemChecked($i)) { $selected+=$state.Choices[$i].Name } }
+        $state.Selection=$selected;$window.DialogResult='OK';$window.Close()
+    })
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=3},@{Control=$list;Kind='TextArea';Lines=12},@{Control=$excluded;Kind='Label';Lines=3;HideWhenEmpty=$true},@{Control=$errorLabel;Kind='Label';Lines=3;HideWhenEmpty=$true}) @($cancel,$ok)
+    Register-SfsuThemedDialog $dialog;$dialog
+}
+
 function Show-SfsuCaptureLocations([object[]]$Reviews) {
     foreach ($review in $Reviews) {
         $dialog=New-SfsuCaptureLocationDialog $review
         try { if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return } }
         finally { $dialog.Dispose() }
+    }
+    if ($Reviews.Count -and $Reviews[0].PSObject.Properties['PrinterReview']) {
+        $printerReview=$Reviews[0].PrinterReview
+        $dialog=New-SfsuPrinterDialog $printerReview Backup
+        try {
+            if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture.';return }
+            foreach ($printer in $printerReview.Printers) { $printer.Selected=($printer.Kind -notin @('Software','Connection') -and $printer.Name -in $dialog.Tag.Selection) }
+            $printerReview.Reviewed=$true
+            foreach ($review in $Reviews) { $review.PrinterReview=$printerReview }
+        } finally { $dialog.Dispose() }
     }
     Start-SfsuUiTask 'Capture profiles' $Reviews
 }
@@ -189,6 +249,24 @@ function Show-SfsuCaptureLocations([object[]]$Reviews) {
 function Show-SfsuRestoreSettings([object[]]$Plans) {
     $started=$false
     try {
+        # One computer-level checklist, even when several employee backups share
+        # a source inventory. Source identity remains in each plan for conflict checks.
+        $printerChoices=@{};$printerErrors=@()
+        foreach ($plan in $Plans) {
+            if (-not $plan.PSObject.Properties['PrinterReview']) { continue }
+            if ($plan.PrinterReview.Error) { $printerErrors+=$plan.PrinterReview.Error }
+            foreach ($printer in $plan.PrinterReview.Printers) { if (-not $printerChoices.ContainsKey($printer.Name)) { $printerChoices[$printer.Name]=$printer } }
+        }
+        if ($printerChoices.Count -or $printerErrors.Count) {
+            $printerReview=[pscustomobject]@{Printers=@($printerChoices.Values | Sort-Object Name);Error=($printerErrors -join ' ');Reviewed=$false}
+            $dialog=New-SfsuPrinterDialog $printerReview Restore
+            try {
+                if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Restore cancelled before account/data changes.';return }
+                foreach ($plan in $Plans) {
+                    if ($plan.PSObject.Properties['PrinterReview']) { $plan.PrinterSelection=@($plan.PrinterReview.Printers | Where-Object { $_.Name -in $dialog.Tag.Selection } | ForEach-Object Name) }
+                }
+            } finally { $dialog.Dispose() }
+        }
         foreach ($plan in $Plans) {
             if ($plan.AccountType -ne 'Local') { continue }
             $dialog=New-SfsuLocalRestoreDialog $plan
@@ -206,4 +284,46 @@ function Show-SfsuRestoreSettings([object[]]$Plans) {
         $script:SfsuUi.ActiveRestorePlans=$Plans
         Start-SfsuUiTask 'Restore backups' $Plans; $started=$true
     } finally { if (-not $started) { Clear-SfsuRestorePasswords $Plans; $script:SfsuUi.ActiveRestorePlans=@() } }
+}
+
+function New-SfsuPrinterHandoffDialog([object[]]$Printers) {
+    $dialog=New-Object Windows.Forms.Form;$dialog.Text='Confirm printer output';$dialog.ClientSize=New-Object Drawing.Size(850,490)
+    $dialog.StartPosition='CenterParent';$dialog.Font=$script:SfsuUi.Form.Font
+    $description=New-Object Windows.Forms.Label
+    $description.Text='These printers are configured. Print a Windows test page for each, then check its name only after you see the page come out. Confirm physical output before handing the computer back.'
+    $dialog.Controls.Add($description)
+    $list=New-Object Windows.Forms.CheckedListBox;$list.CheckOnClick=$true;$list.HorizontalScrollbar=$true;$list.IntegralHeight=$false
+    $list.AccessibleName='Printers with physical test-page output confirmed';$dialog.Controls.Add($list)
+    $choices=@($Printers | Where-Object { $_.Status -in @('Configured','Reused') } | Sort-Object Name -Unique)
+    foreach ($printer in $choices) { [void]$list.Items.Add($printer.Name,$false) }
+    $confirm=New-SfsuButton $dialog 'Confirm printed output' 0 190;$confirm.Name='PrimaryAction';$confirm.Enabled=$false
+    $later=New-SfsuButton $dialog 'Leave unconfirmed' 0 180;$later.DialogResult='Cancel'
+    $dialog.AcceptButton=$confirm;$dialog.CancelButton=$later
+    $dialog.Tag=[pscustomobject]@{List=$list;Choices=$choices;Confirmed=$false;Confirm=$confirm}
+    $list.Add_ItemCheck({
+        param($sender,$event)
+        $count=$sender.CheckedItems.Count
+        if ($event.NewValue -eq [Windows.Forms.CheckState]::Checked -and $event.CurrentValue -ne [Windows.Forms.CheckState]::Checked) { $count++ }
+        elseif ($event.NewValue -ne [Windows.Forms.CheckState]::Checked -and $event.CurrentValue -eq [Windows.Forms.CheckState]::Checked) { $count-- }
+        $sender.FindForm().Tag.Confirm.Enabled=($count -eq $sender.Items.Count -and $count -gt 0)
+    })
+    $confirm.Add_Click({
+        param($sender,$event)
+        $window=$sender.FindForm()
+        if ($window.Tag.List.CheckedItems.Count -ne $window.Tag.List.Items.Count -or $window.Tag.List.Items.Count -eq 0) { return }
+        $window.Tag.Confirmed=$true;$window.DialogResult='OK';$window.Close()
+    })
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$list;Kind='TextArea';Lines=10}) @($later,$confirm)
+    Register-SfsuThemedDialog $dialog;$dialog
+}
+
+function Show-SfsuPrinterHandoff([object[]]$Printers) {
+    if (-not @($Printers | Where-Object { $_.Status -in @('Configured','Reused') }).Count) { return }
+    $dialog=New-SfsuPrinterHandoffDialog $Printers
+    $owner=$script:SfsuUi.Form
+    if ($script:SfsuUi.ProgressWindow -and -not $script:SfsuUi.ProgressWindow.IsDisposed -and $script:SfsuUi.ProgressWindow.Visible) { $owner=$script:SfsuUi.ProgressWindow }
+    try {
+        if ($dialog.ShowDialog($owner) -eq 'OK' -and $dialog.Tag.Confirmed) { $script:SfsuUi.Status.Text='Technician confirmed physical test-page output for the listed printers. Migration report records configuration results.' }
+        else { $script:SfsuUi.Status.Text='Printers configured; physical output remains unconfirmed. Confirm test-page output before handoff.' }
+    } finally { $dialog.Dispose() }
 }

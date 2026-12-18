@@ -12,3 +12,6 @@
 
 # Shared runtime appearance preference (ships with Classic when absent).
 /App/Settings/
+
+# Local screenshots and real log samples from test machines (may show user or host names).
+/archive/

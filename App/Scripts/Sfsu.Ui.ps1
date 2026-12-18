@@ -307,11 +307,13 @@ function Start-SfsuUiTask([string]$Action, [object[]]$Items=@()) {
     [void]$worker.AddScript($task.ToString()).AddArgument($script:SfsuUi.Root).AddArgument($Action).AddArgument($Items).AddArgument($script:SfsuUi.Credential).AddArgument($LdapServer).AddArgument($script:SfsuUi.UseDirectory).AddArgument($script:SfsuUi.MigrationControl)
     $script:SfsuUi.Worker=$worker
     try {
+        Update-SfsuPrimaryAction
         if ($Action -in @('Capture profiles','Restore backups')) { Show-SfsuMigrationProgressWindow $Action }
         $script:SfsuUi.Pending=$worker.BeginInvoke(); $script:SfsuUi.Timer.Start()
     }
     catch {
         $worker.Dispose(); $script:SfsuUi.Worker=$null; $script:SfsuUi.Tabs.Enabled=$true; $script:SfsuUi.Cancel.Enabled=$false
+        Update-SfsuPrimaryAction
         if ($Action -in @('Capture profiles','Restore backups')) { Update-SfsuMigrationProgressWindow $null Failed }
         throw
     }
@@ -546,11 +548,13 @@ $footerActions=New-Object Windows.Forms.FlowLayoutPanel; $footerActions.Name='Th
 $footer.SetColumnSpan($footerActions,2)
 $open=New-SfsuButton $footerActions 'Open latest report' 18 180; $open.Enabled=$false
 $logs=New-SfsuButton $footerActions 'Open Logs folder' 212 170
-$cancelTask=New-SfsuButton $footerActions 'Cancel task' 396 135; $cancelTask.Enabled=$false
+$footerTaskActions=New-Object Windows.Forms.FlowLayoutPanel; $footerTaskActions.Name='ThemeSurface'; $footerTaskActions.AutoSize=$true; $footerTaskActions.AutoSizeMode='GrowAndShrink'; $footerTaskActions.WrapContents=$false; $footerTaskActions.Margin=New-Object Windows.Forms.Padding(0); $footerActions.Controls.Add($footerTaskActions)
+$cancelTask=New-SfsuButton $footerTaskActions 'Cancel task' 396 135; $cancelTask.Enabled=$false
+$chooseTheme=New-SfsuButton $footerTaskActions 'Theme & Font' 0 160; $chooseTheme.UseMnemonic=$false; $chooseTheme.Name='ChooseTheme'
+$chooseTheme.AccessibleDescription='Alt+T. Choose and save the shared toolkit appearance.'
 $migrationProgress=New-Object Windows.Forms.ProgressBar; $migrationProgress.Width=180; $migrationProgress.Height=24; $migrationProgress.Visible=$false; $migrationProgress.AccessibleName='Progress of the current native migration command'; $footerActions.Controls.Add($migrationProgress)
 $script:SfsuUi.MigrationProgress=$migrationProgress
-$chooseTheme=New-SfsuButton $footer 'Theme & Font' 0 160; $chooseTheme.UseMnemonic=$false; $chooseTheme.Name='ChooseTheme'; $chooseTheme.Anchor='Bottom,Right'; $footer.SetCellPosition($chooseTheme,(New-Object Windows.Forms.TableLayoutPanelCellPosition(1,1)))
-$chooseTheme.AccessibleDescription='Alt+T. Choose and save the shared toolkit appearance.'
+$primaryActions=New-Object Windows.Forms.FlowLayoutPanel; $primaryActions.AutoSize=$true; $primaryActions.WrapContents=$false; $primaryActions.Anchor='Bottom,Right'; $primaryActions.Margin=New-Object Windows.Forms.Padding(0); $footer.Controls.Add($primaryActions,1,1)
 $status=New-Object Windows.Forms.Label; $status.Dock='Fill'; $status.AutoSize=$true; $status.MinimumSize=New-Object Drawing.Size(0,44); $status.Text='Ready.'; $footer.Controls.Add($status,0,1)
 Initialize-SfsuAccessibleStatus $status
 if ($script:SfsuUi.PreferenceWarning) { $status.Text=$script:SfsuUi.PreferenceWarning }
@@ -564,8 +568,9 @@ $backupBar=New-Object Windows.Forms.FlowLayoutPanel; $backupBar.Dock='Top'; $bac
 $refresh=New-SfsuButton $backupBar 'Refresh profiles' 12 150
 $credentials=New-SfsuButton $backupBar 'Directory credentials...' 174 200
 $manual=New-SfsuButton $backupBar 'Assign Display Name' 386 230
-$prepare=New-SfsuButton $backupBar 'Back up selected profiles' 628 250
+$prepare=New-SfsuButton $primaryActions 'Back up selected profiles' 0 250
 $prepare.Name='PrimaryAction'
+$script:SfsuUi.BackupAction=$prepare
 $all=New-SfsuButton $backupBar 'Select all' 12 110 53
 $none=New-SfsuButton $backupBar 'Select none' 134 120 53
 $profiles=New-SfsuGrid $backupPage @(
@@ -585,8 +590,10 @@ $restoreBar=New-Object Windows.Forms.FlowLayoutPanel; $restoreBar.Dock='Top'; $r
 $refreshBackups=New-SfsuButton $restoreBar 'Refresh backups' 12 155
 $currentNames=New-SfsuButton $restoreBar 'Refresh current names' 179 205
 $restoreCredentials=New-SfsuButton $restoreBar 'Directory credentials...' 396 205
-$review=New-SfsuButton $restoreBar 'Restore selected backups' 613 260
+$review=New-SfsuButton $primaryActions 'Restore selected backups' 0 260
 $review.Name='PrimaryAction'
+$review.Visible=$false
+$script:SfsuUi.RestoreAction=$review
 $backups=New-SfsuGrid $restorePage @(
     @{Id='Selected';Title='Select';Weight=6}, @{Id='SfsuId';Title='SFSU ID';Weight=11}, @{Id='AccountName';Title='Account';Weight=14}, @{Id='DisplayName';Title='Name';Weight=18},
     @{Id='Timestamp';Title='Timestamp (Pacific)';Weight=20}, @{Id='SourceComputer';Title='Computer';Weight=13},
@@ -606,8 +613,16 @@ $backups.Add_CellFormatting({
 $restorePage.Controls.Add($restoreBar); $script:SfsuUi.Backups=$backups
 $form.Controls.Add($tabs); $form.Controls.Add($footer); $form.Controls.Add($notice); $form.Controls.Add($header)
 $header.TabIndex=0; $tabs.TabIndex=1; $footer.TabIndex=2; $backupBar.TabIndex=0; $profiles.TabIndex=1; $restoreBar.TabIndex=0; $backups.TabIndex=1
-foreach ($bar in @($backupBar,$restoreBar,$footerActions)) { $tabIndex=0; foreach ($child in $bar.Controls) { $child.TabIndex=$tabIndex; $tabIndex++ } }
-$chooseTheme.TabIndex=1; $footerActions.TabIndex=0
+foreach ($bar in @($backupBar,$restoreBar,$footerActions,$footerTaskActions,$primaryActions)) { $tabIndex=0; foreach ($child in $bar.Controls) { $child.TabIndex=$tabIndex; $tabIndex++ } }
+$primaryActions.TabIndex=2; $footerActions.TabIndex=0; $status.TabIndex=1
+function Update-SfsuPrimaryAction {
+    $restore=$script:SfsuUi.Tabs.SelectedIndex -eq 1
+    # Review-dialog callers have local $review data. Resolve controls explicitly
+    # from UI state rather than PowerShell's dynamically inherited caller scope.
+    $script:SfsuUi.BackupAction.Visible=-not $restore; $script:SfsuUi.RestoreAction.Visible=$restore
+    $script:SfsuUi.BackupAction.Enabled=$null -eq $script:SfsuUi.Worker; $script:SfsuUi.RestoreAction.Enabled=$null -eq $script:SfsuUi.Worker
+}
+Update-SfsuPrimaryAction
 $tabs.AccessibleName='Backup and restore views'
 $tabs.Add_DrawItem({
     param($sender,$event)
@@ -712,7 +727,7 @@ $form.Add_KeyDown({
         'R' { if ($script:SfsuUi.Tabs.SelectedIndex -eq 0) { $target=$refresh } else { $target=$refreshBackups } }
         'D' { if ($script:SfsuUi.Tabs.SelectedIndex -eq 0) { $target=$credentials } else { $target=$restoreCredentials } }
         'N' { if ($script:SfsuUi.Tabs.SelectedIndex -eq 0) { $target=$manual } }
-        'P' { if ($script:SfsuUi.Tabs.SelectedIndex -eq 0) { $target=$prepare } else { $target=$review } }
+        'P' { if ($script:SfsuUi.Tabs.SelectedIndex -eq 0) { $target=$script:SfsuUi.BackupAction } else { $target=$script:SfsuUi.RestoreAction } }
     }
     if ($null -ne $target -and $target.Enabled) { $target.PerformClick(); $event.Handled=$true; $event.SuppressKeyPress=$true }
 })
@@ -750,7 +765,7 @@ $review.Add_Click({
     if ($items.Count -eq 0) { Show-SfsuMessage 'Check at least one verified backup to restore.'; return }
     Start-SfsuUiTask 'Review restore selection' $items
 })
-$tabs.Add_SelectedIndexChanged({ if ($script:SfsuUi.Tabs.SelectedIndex -eq 1) { Start-SfsuUiTask 'List backups' } })
+$tabs.Add_SelectedIndexChanged({ Update-SfsuPrimaryAction; if ($script:SfsuUi.Tabs.SelectedIndex -eq 1) { Start-SfsuUiTask 'List backups' } })
 $open.Add_Click({ try { Start-Process -FilePath $script:SfsuUi.LatestReport | Out-Null } catch { Show-SfsuMessage $_.Exception.Message } })
 $logs.Add_Click({
     try { $path=Join-Path $script:SfsuUi.Root 'Logs'; [void][IO.Directory]::CreateDirectory($path); Start-Process explorer.exe -ArgumentList ('"'+$path+'"') | Out-Null }
@@ -776,7 +791,7 @@ $timer.Add_Tick({
         return
     }
     $script:SfsuUi.Timer.Stop()
-    $nextReviews=$null; $nextPlans=$null; $migrationOutcome='Failed'; $migrationReport=''
+    $nextReviews=$null; $nextPlans=$null; $printerHandoff=@(); $migrationOutcome='Failed'; $migrationReport=''; $blockedProfileMessage=''
     try {
         $output=@($script:SfsuUi.Worker.EndInvoke($script:SfsuUi.Pending))
         if ($script:SfsuUi.Worker.HadErrors) { throw [string]$script:SfsuUi.Worker.Streams.Error[0] }
@@ -784,7 +799,11 @@ $timer.Add_Tick({
         $result=$output[-1]
         $script:SfsuUi.LatestReport=$result.ReportPath; $script:SfsuUi.Open.Enabled=$true
         if ($script:SfsuUi.Action -in @('Capture profiles','Restore backups')) { $migrationOutcome=$result.Outcome; $migrationReport=$result.ReportPath }
-        switch ($script:SfsuUi.Action) {
+        if ($script:SfsuUi.Action -eq 'Restore backups' -and $result.Outcome -in @('Completed','CompletedWithWarnings') -and $result.PSObject.Properties['PrinterResults']) { $printerHandoff=@($result.PrinterResults) }
+        if ($result.PSObject.Properties['BlockedProfileMessage'] -and $result.BlockedProfileMessage) {
+            $blockedProfileMessage=$result.BlockedProfileMessage
+            $script:SfsuUi.Status.Text='Task stopped: sign out the selected user, refresh profiles, and try again.'
+        } else { switch ($script:SfsuUi.Action) {
             'Discover profiles' { Set-SfsuProfileRows @($result.Profiles); $script:SfsuUi.Status.Text="$(@($result.Profiles).Count) domain/local profile directories. Directory: $($result.DirectoryStatus). Check identities before backup." }
             'Prepare folders' {
                 $script:SfsuUi.Status.Text="$(@($result.Paths).Count) folders prepared; $(@($result.Errors).Count) errors. No employee data captured. See the report for details."
@@ -795,7 +814,7 @@ $timer.Add_Tick({
             'Review restore selection' { $nextPlans=@($result.Plans) }
             'Capture profiles' { $script:SfsuUi.Status.Text='Capture '+$result.Outcome.Replace('CompletedWithWarnings','completed with warnings').ToLowerInvariant()+'. See the report for recorded results.' }
             'Restore backups' { $script:SfsuUi.Status.Text='Restore '+$result.Outcome.Replace('CompletedWithWarnings','completed with warnings').ToLowerInvariant()+'. See the report for recorded results.' }
-        }
+        } }
     } catch {
         $script:SfsuUi.Status.Text='Task stopped: ' + $_.Exception.Message
         if ($script:SfsuUi.Cancelled) { $script:SfsuUi.Status.Text='Task cancelled. Review the latest report; unfinished stores/accounts/data were preserved.' }
@@ -818,12 +837,15 @@ $timer.Add_Tick({
         if ($script:SfsuUi.Action -eq 'Restore backups') { Clear-SfsuRestorePasswords $script:SfsuUi.ActiveRestorePlans; $script:SfsuUi.ActiveRestorePlans=@() }
         $script:SfsuUi.MigrationProgress.Visible=$false
         $script:SfsuUi.Tabs.Enabled=$true; $script:SfsuUi.Cancel.Enabled=$false
+        Update-SfsuPrimaryAction
         if ($script:SfsuUi.CloseWhenDone) { $script:SfsuUi.Form.Close() }
     }
     if (-not $script:SfsuUi.CloseWhenDone -and -not $script:SfsuUi.Cancelled) {
         try {
-            if ($null -ne $nextReviews) { Show-SfsuCaptureLocations $nextReviews }
+            if ($blockedProfileMessage) { Show-SfsuSignOutRequired $blockedProfileMessage }
+            elseif ($null -ne $nextReviews) { Show-SfsuCaptureLocations $nextReviews }
             elseif ($null -ne $nextPlans) { Show-SfsuRestoreSettings $nextPlans }
+            elseif ($printerHandoff.Count) { Show-SfsuPrinterHandoff $printerHandoff }
         } catch { $script:SfsuUi.Status.Text='Could not start the operation: '+$_.Exception.Message }
     }
 })

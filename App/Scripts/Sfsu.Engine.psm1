@@ -6,8 +6,10 @@ Import-Module (Join-Path $PSScriptRoot 'Sfsu.Logging.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Inventory.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Launch.psm1')
 if (-not ('Sfsu.Engine.NativeRun' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'Sfsu.Engine.Native.cs') }
+if (-not ('Sfsu.Engine.PrinterDiscovery' -as [type])) { throw 'Close and restart the application to load the updated printer discovery helper.' }
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Policy.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Progress.psm1')
+. (Join-Path $PSScriptRoot 'Sfsu.Printers.ps1')
 
 function Test-SfsuMigrationCancellation($Control) {
     if ($Control -and $Control.CancelRequested) { throw [OperationCanceledException]::new('The technician cancelled the operation. Partial stores/accounts/data are preserved; no rollback is implied.') }
@@ -273,11 +275,17 @@ function Get-SfsuUserArguments([string]$Sid) {
 
 function Save-SfsuEngineManifest([string]$Path,$Data) { Write-SfsuAtomicText (Join-Path $Path 'backup.json') (ConvertTo-Json $Data -Depth 20) }
 
+function Stop-SfsuLoadedCaptureProfile($Profile) {
+    $message='Backup cannot continue because this profile is signed in or still in use:' + "`r`n`r`n" + $Profile.DisplayName + ' (' + $Profile.ProfilePath + ')' + "`r`n`r`nSign out this user, choose Refresh profiles, and try again. Locking or disconnecting the session does not sign the user out."
+    throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message),'SfsuProfileInUse',[Management.Automation.ErrorCategory]::ResourceBusy,$Profile.ProfilePath)
+}
+
 function Assert-SfsuCaptureProfile($Profile) {
     Assert-SfsuIdentityEvidence $Profile $Profile.ProfileSid
-    if ($Profile.Loaded) { throw ('Sign out the selected employee before capture so browser databases and settings are closed: '+$Profile.ProfilePath) }
+    if ($Profile.Loaded) { Stop-SfsuLoadedCaptureProfile $Profile }
     $registered=@(Get-CimInstance -ClassName Win32_UserProfile | Where-Object SID -eq $Profile.ProfileSid)
-    if ($registered.Count -ne 1 -or $registered[0].Loaded -or [IO.Path]::GetFullPath($registered[0].LocalPath).TrimEnd('\') -ine [IO.Path]::GetFullPath($Profile.ProfilePath).TrimEnd('\')) { throw 'The source profile registration/path changed or is now loaded. Refresh profiles before capture.' }
+    if ($registered.Count -eq 1 -and $registered[0].Loaded) { Stop-SfsuLoadedCaptureProfile $Profile }
+    if ($registered.Count -ne 1 -or [IO.Path]::GetFullPath($registered[0].LocalPath).TrimEnd('\') -ine [IO.Path]::GetFullPath($Profile.ProfilePath).TrimEnd('\')) { throw 'The source profile registration/path changed. Refresh profiles before capture.' }
 }
 
 function Invoke-SfsuCaptureReview {
@@ -288,10 +296,12 @@ function Invoke-SfsuCaptureReview {
         Start-SfsuLogStep $run locations
         $hostInfo=Assert-SfsuMigrationHost Backup
         $registeredProfiles=@(Get-CimInstance -ClassName Win32_UserProfile)
+        $printerReview=Get-SfsuPrinterReview
         $reviews=foreach ($profile in $Profiles) {
             Assert-SfsuCaptureProfile $profile
             $review=Get-SfsuLocationReview $profile
             $review.PackageRoot=$PackageRoot
+            $review | Add-Member NoteProperty PrinterReview $printerReview -Force
             $review.OtherProfiles=@($registeredProfiles | Where-Object { $_.SID -ne $profile.ProfileSid -and -not $_.Special } | ForEach-Object LocalPath)
             if (@($review.Issues).Count) { Write-SfsuLogEvent -Run $run -StepId locations -Message 'Folder discovery notes are available for this source.' -Details (@($review.Issues) -join "`r`n") }
             $review
@@ -302,6 +312,9 @@ function Invoke-SfsuCaptureReview {
     } catch {
         Write-SfsuLogEvent -Run $run -Severity ERROR -Message $_.Exception.Message
         Complete-SfsuLogRun $run Failed 'Capture planning stopped; no capture ran.' | Out-Null
+        if ($_.FullyQualifiedErrorId -like 'SfsuProfileInUse*') {
+            return [pscustomobject]@{BlockedProfileMessage=$_.Exception.Message;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
+        }
         throw
     }
 }
@@ -340,9 +353,9 @@ function Read-SfsuStoreEstimate([string]$Path) {
 function Invoke-SfsuCapture {
     param([string]$PackageRoot,[object[]]$Reviews,$Control=$null)
     if (@($Reviews).Count -eq 0) { throw 'Select at least one reviewed profile.' }
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Backup -Steps @(@{Id='preflight';Title='Check all selected sources and native dependencies'},@{Id='capture';Title='Estimate and capture selected profiles'},@{Id='verify';Title='Verify all compressed stores'}) -Label 'Native USMT capture; unencrypted compressed stores; cloud uploads assumed complete.'
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Backup -Steps @(@{Id='preflight';Title='Check all selected sources and native dependencies'},@{Id='capture';Title='Estimate and capture selected profiles'},@{Id='verify';Title='Verify all compressed stores'},@{Id='printers';Title='Capture selected printers'}) -Label 'Native USMT capture; unencrypted compressed stores; cloud uploads assumed complete.'
     $paths=New-Object Collections.Generic.List[string]; $errors=New-Object Collections.Generic.List[string]
-    $backups=New-Object Collections.Generic.List[object]; $active='preflight'; $outcome='Failed'; $current=$null
+    $backups=New-Object Collections.Generic.List[object]; $active='preflight'; $outcome='Failed'; $current=$null; $blockedProfileMessage=''
     try {
         Initialize-SfsuWorkflowProgress $Control Backup @($Reviews | ForEach-Object { [string]$_.Profile.DisplayName })
         Start-SfsuLogStep $run preflight
@@ -364,6 +377,7 @@ function Invoke-SfsuCapture {
             $paths.Add($current.Path); $backups.Add($current)
             $current.Manifest.SchemaVersion=4; $current.Manifest.Status='Capturing'
             $current.Manifest['Engine']=[ordered]@{Store='Store';SourceSid=$review.Profile.ProfileSid;Architecture=$tools.Architecture;ToolVersion=$tools.Version;ToolFiles=$tools.Files;SourceOS=$hostInfo.Version;PolicyFiles=@();Policy=$null;CaptureExitCode=$null;VerifyExitCode=$null;EfsDecryptionVerified=$false;CaptureRunId=$run.RunId}
+            if ($review.PSObject.Properties['PrinterReview']) { $current.Manifest['Printers']=@{Version=2;Status='Pending';Sha256=''} }
             Save-SfsuEngineManifest $current.Path $current.Manifest
             $lease=Enter-SfsuPathGuard $current.Path
             try {
@@ -459,12 +473,17 @@ function Invoke-SfsuCapture {
             } finally { if ($hold) { $hold.Dispose() }; $lease.Dispose() }
         }
         Complete-SfsuLogStep $run verify Passed 'Store verification ended; detailed evidence and limitations are retained.'
+        $active='printers';Start-SfsuLogStep $run printers
+        Set-SfsuWorkflowStage $Control Printers 0 'Capturing selected printers'
+        $printerWarnings=Save-SfsuPrinterCapture $Reviews $backups $run $Control
+        Complete-SfsuLogStep $run printers Passed 'Printer capture results recorded separately from USMT store integrity.'
         Set-SfsuWorkflowStage $Control Finalizing 0 'Finalizing reports'
         $outcome='Completed'
-        if (@($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
+        if ($printerWarnings -or @($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
         Complete-SfsuLogRun $run Completed 'Capture finished; native results, profile-file inclusion and store-integrity checks are recorded.' | Out-Null
     } catch {
         $cancelled=$_.Exception -is [OperationCanceledException]; $outcome='Failed'; if ($cancelled) { $outcome='Cancelled' }
+        if ($_.FullyQualifiedErrorId -like 'SfsuProfileInUse*') { $blockedProfileMessage=$_.Exception.Message }
         $errors.Add($_.Exception.Message)
         foreach ($backup in $backups) {
             if (-not $backup.Manifest.HasMigrationData) { $backup.Manifest.Status=if ($cancelled) { 'CaptureCancelled' } else { 'CaptureFailed' }; try { Save-SfsuEngineManifest $backup.Path $backup.Manifest } catch { } }
@@ -476,7 +495,7 @@ function Invoke-SfsuCapture {
         Set-SfsuMigrationProgress $Control ('Capture '+$outcome)
         Complete-SfsuWorkflowProgress $Control $outcome
     }
-    [pscustomobject]@{Paths=$paths.ToArray();Errors=$errors.ToArray();Outcome=$outcome;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
+    [pscustomobject]@{Paths=$paths.ToArray();Errors=$errors.ToArray();Outcome=$outcome;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory;BlockedProfileMessage=$blockedProfileMessage}
 }
 
 function Get-SfsuDestinationProfiles { @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction Stop) }
@@ -544,7 +563,15 @@ function Get-SfsuRestorePlans {
         }
         Test-SfsuMigrationRules $policy
         [void](Assert-SfsuSafePath (Join-Path $path 'Store/USMT/USMT.MIG'))
-        $plans.Add([pscustomobject]@{Path=$path;Manifest=$manifest;ProfileSid=$sid;AccountType=$manifest.Identity.AccountType;AccountName=$name;DisplayName=$manifest.Identity.DisplayName;LocalOptions=$options;PolicyDirectory=$policy})
+        $plan=[pscustomobject]@{Path=$path;Manifest=$manifest;ProfileSid=$sid;AccountType=$manifest.Identity.AccountType;AccountName=$name;DisplayName=$manifest.Identity.DisplayName;LocalOptions=$options;PolicyDirectory=$policy;PrinterSelection=$null;PrinterReview=$null}
+        $printerError='';$savedPrinters=@()
+        try { $savedPrinters=@(Get-SfsuSavedPrinters $plan) } catch { $printerError=$_.Exception.Message }
+        if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'Failed') { $printerError='Printers were not successfully captured in this backup.' }
+        if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'CapturedWithWarnings') { $printerError='Printer capture recorded issues. Available records are listed; review the original backup report for missing endpoints/defaults or failed selections.' }
+        if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'Pending') { $printerError='Printer capture did not finish for this backup.' }
+        $plan.PrinterReview=[pscustomobject]@{Printers=$savedPrinters;Error=$printerError;Reviewed=$false}
+        if ($backup.PSObject.Properties['PrinterSelection']) { $plan.PrinterSelection=$backup.PrinterSelection }
+        $plans.Add($plan)
     }
     $plans.ToArray()
 }
@@ -563,7 +590,8 @@ function Invoke-SfsuRestorePlanning {
 
 function Invoke-SfsuRestore {
     param([string]$PackageRoot,[object[]]$Backups,$Control=$null)
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='accounts';Title='Apply and verify requested local-account settings'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
+    $script:SfsuPrinterResults=@()
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='accounts';Title='Apply and verify requested local-account settings'},@{Id='printers';Title='Restore selected printers'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
     $created=New-Object Collections.Generic.List[object]; $errors=New-Object Collections.Generic.List[string]; $active='preflight'; $outcome='Failed'; $plans=@()
     $storeGuards=New-Object Collections.Generic.List[object]; $storeStreams=New-Object Collections.Generic.List[object]
     $hasWarnings=$false
@@ -572,6 +600,10 @@ function Invoke-SfsuRestore {
         $hostInfo=Assert-SfsuMigrationHost Restore; $tools=Get-SfsuToolset $PackageRoot $hostInfo.Architecture Restore $hostInfo.Build
         Write-SfsuLogEvent -Run $run -StepId preflight -Message 'Selected native USMT toolset.' -Details (ConvertTo-Json @{Operation='Restore';HostBuild=$hostInfo.Build;Architecture=$tools.Architecture;ToolDirectory=$tools.Directory;ToolVersion=$tools.Version} -Compress)
         $plans=@(Get-SfsuRestorePlans -PackageRoot $PackageRoot -Backups $Backups -RequireOptions)
+        $printerCapabilityError=''
+        if (@($plans | Where-Object { $null -ne $_.PrinterSelection -and @($_.PrinterSelection).Count -gt 0 }).Count) {
+            try { Assert-SfsuPrinterCapabilities;$null=@(Get-SfsuPrinterInventory) } catch { $printerCapabilityError=$_.Exception.Message }
+        }
         $sizes=@(foreach ($plan in $plans) {
             $size=0.0
             foreach ($field in @('EstimatedStoreBytes','StoreLength')) { if ($plan.Manifest.Engine.PSObject.Properties[$field] -and [double]$plan.Manifest.Engine.$field -gt 0) { $size=[double]$plan.Manifest.Engine.$field; break } }
@@ -650,6 +682,16 @@ function Invoke-SfsuRestore {
             Write-SfsuCheckpoint -Run $run -StepId accounts -Status Passed -Message ('Verified '+$record.Plan.AccountName+': Enabled='+$record.Plan.LocalOptions.Enabled+'; Administrators member='+$record.Plan.LocalOptions.Administrator+'.')
         }
         Complete-SfsuLogStep $run accounts Passed 'Requested local-account settings were checked; domain-account memberships were not changed by the application.'
+        $active='printers';Start-SfsuLogStep $run printers
+        $script:SfsuPrinterResults=@()
+        Set-SfsuWorkflowStage $Control Printers 0 'Configuring selected printers'
+        foreach ($plan in $plans) { if ($plan.PrinterReview.Error) { $hasWarnings=$true;Write-SfsuPrinterResult $run 'Saved printer package' Unavailable $plan.PrinterReview.Error } }
+        if ($printerCapabilityError) {
+            $hasWarnings=$true
+            foreach ($name in @($plans | ForEach-Object { $_.PrinterSelection } | Sort-Object -Unique)) { Write-SfsuPrinterResult $run $name Unavailable $printerCapabilityError }
+        }
+        elseif (Restore-SfsuPrinters $plans $run $Control) { $hasWarnings=$true }
+        Complete-SfsuLogStep $run printers Passed 'Printer configuration results recorded.'
         $outcome='Completed'; if ($hasWarnings) { $outcome='CompletedWithWarnings' }
         Complete-SfsuLogRun $run Completed 'Restore finished; native results, profile registrations and requested account states are recorded.' | Out-Null
     } catch {
@@ -674,7 +716,7 @@ function Invoke-SfsuRestore {
         Set-SfsuMigrationProgress $Control ('Restore '+$outcome)
         Complete-SfsuWorkflowProgress $Control $outcome
     }
-    [pscustomobject]@{Outcome=$outcome;Errors=$errors.ToArray();ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
+    [pscustomobject]@{Outcome=$outcome;Errors=$errors.ToArray();ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory;PrinterResults=@($script:SfsuPrinterResults)}
 }
 
-Export-ModuleMember -Function Invoke-SfsuCaptureReview,Invoke-SfsuCapture,Invoke-SfsuRestorePlanning,Invoke-SfsuRestore,Set-SfsuCaptureLocations
+Export-ModuleMember -Function Invoke-SfsuCaptureReview,Invoke-SfsuCapture,Invoke-SfsuRestorePlanning,Invoke-SfsuRestore,Set-SfsuCaptureLocations,Get-SfsuPrinterReview

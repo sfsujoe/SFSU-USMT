@@ -129,11 +129,49 @@ try {
         ${function:Confirm-SfsuMigrationCancellation}=$originalConfirmation
     }
 
+    $printerReview=[pscustomobject]@{Error='';Reviewed=$false;Printers=@(
+        [pscustomobject]@{Name='Department copier';DriverName='Vendor PCL';PortName='IP_lab';Address='192.0.2.11';Kind='Hardware';Selected=$true},
+        [pscustomobject]@{Name='Old printer';DriverName='Vendor PCL';PortName='USB001';Address='';Kind='Hardware';Selected=$true},
+        [pscustomobject]@{Name='PDF';DriverName='Microsoft Print To PDF';PortName='PORTPROMPT:';Address='';Kind='Software';Selected=$false})}
+    $dialog=New-SfsuPrinterDialog $printerReview Backup
+    $dialog.Add_Shown({
+        param($sender,$event)
+        Assert-True ($sender.Tag.List.Items.Count -eq 2 -and $sender.Tag.List.CheckedItems.Count -eq 2) 'The printer checklist offers hardware and excludes software queues.'
+        $sender.Tag.List.SetItemChecked(1,$false)
+        Save-Dialog $sender 'printers-normal.png';$sender.AcceptButton.PerformClick()
+    })
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'OK' -and $dialog.Tag.Selection.Count -eq 1 -and $dialog.Tag.Selection[0] -eq 'Department copier') 'A technician can select individual hardware printers.' } finally { $dialog.Dispose() }
+    $dialog=New-SfsuPrinterDialog $printerReview Restore
+    $dialog.Add_Shown({param($sender,$event) for ($i=0;$i -lt $sender.Tag.List.Items.Count;$i++) { $sender.Tag.List.SetItemChecked($i,$false) };$sender.AcceptButton.PerformClick()})
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'OK' -and $dialog.Tag.Selection.Count -eq 0) 'Clearing the checklist explicitly skips printer restore.' } finally { $dialog.Dispose() }
+    $dialog=New-SfsuPrinterDialog $printerReview Backup
+    $dialog.Add_Shown({param($sender,$event) $sender.Tag.List.SetItemChecked(0,$false);$sender.CancelButton.PerformClick()})
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'Cancel' -and $printerReview.Printers[0].Selected -and -not $printerReview.Reviewed) 'Cancelling printer review does not change saved selections.' } finally { $dialog.Dispose() }
+
+    $handoffPrinters=@([pscustomobject]@{Name='Department copier';Status='Configured'},[pscustomobject]@{Name='Lab printer';Status='Reused'},[pscustomobject]@{Name='Missing driver';Status='ManualSetup'})
+    $dialog=New-SfsuPrinterHandoffDialog $handoffPrinters
+    $dialog.Add_Shown({
+        param($sender,$event)
+        Assert-True ($sender.Tag.List.Items.Count -eq 2 -and $sender.Tag.List.CheckedItems.Count -eq 0 -and -not $sender.AcceptButton.Enabled) 'Only configured/reused queues appear; physical-output confirmation starts unchecked.'
+        $sender.Tag.List.SetItemChecked(0,$true)
+        Assert-True (-not $sender.AcceptButton.Enabled -and -not $sender.Tag.Confirmed) 'One printed page cannot confirm a different printer.'
+        $sender.Tag.List.SetItemChecked(1,$true)
+        Assert-True $sender.AcceptButton.Enabled 'Confirmation becomes available after all listed pages are explicitly checked.'
+        $sender.Tag.List.SetItemChecked(0,$false)
+        Assert-True (-not $sender.AcceptButton.Enabled) 'Unchecking a page removes the ability to confirm all printers.'
+        $sender.Tag.List.SetItemChecked(0,$true)
+        Save-Dialog $sender 'printer-handoff-normal.png';$sender.AcceptButton.PerformClick()
+    })
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'OK' -and $dialog.Tag.Confirmed) 'Technician acknowledgement confirms physical output without submitting a print job.' } finally { $dialog.Dispose() }
+    $dialog=New-SfsuPrinterHandoffDialog $handoffPrinters
+    $dialog.Add_Shown({param($sender,$event) $sender.CancelButton.PerformClick()})
+    try { Assert-True ($dialog.ShowDialog($main) -eq 'Cancel' -and -not $dialog.Tag.Confirmed) 'Deferral/closing cannot manufacture physical-printing evidence.' } finally { $dialog.Dispose() }
+
     # Render forms in the shared dark theme with 200% text. Layout uses the
     # existing scrollable/accessibility framework and does not save preferences.
     $script:SfsuUi.ThemeId='Dark'; $script:SfsuUi.TextScale=200; Update-SfsuAppearance
-    foreach ($kind in @('local','locations','cancel')) {
-        $dialog=if ($kind -eq 'local') { New-SfsuLocalRestoreDialog $plan } elseif ($kind -eq 'cancel') { New-SfsuCancellationDialog 'Restore backups' } else { New-SfsuCaptureLocationDialog $reviewPlan }
+    foreach ($kind in @('local','locations','cancel','printers','handoff')) {
+        $dialog=if ($kind -eq 'local') { New-SfsuLocalRestoreDialog $plan } elseif ($kind -eq 'cancel') { New-SfsuCancellationDialog 'Restore backups' } elseif ($kind -eq 'printers') { New-SfsuPrinterDialog $printerReview Restore } elseif ($kind -eq 'handoff') { New-SfsuPrinterHandoffDialog $handoffPrinters } else { New-SfsuCaptureLocationDialog $reviewPlan }
         $dialog.Add_Shown({param($sender,$event) Update-SfsuDialogLayout $sender -Force; Save-Dialog $sender ($sender.Text.Replace(' ','-')+'-large.png'); $sender.DialogResult='Cancel'; $sender.Close()})
         try { [void]$dialog.ShowDialog($main); Assert-True ($dialog.AutoScroll -and $dialog.SfsuLayout.Rows.Count -gt 0 -and $dialog.AccessibleName -eq $dialog.Text) 'Large-text migration dialogs keep measured scrollable layout and an accessible name.' } finally { $dialog.Dispose() }
     }
