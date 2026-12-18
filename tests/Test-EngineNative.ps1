@@ -41,6 +41,14 @@ $arguments=& $module { param($path) '-NoLogo -NoProfile -NonInteractive -Executi
 $run=[Sfsu.Engine.NativeRun]::new($executable,$arguments,$root)
 try { $deadline=[DateTime]::UtcNow.AddSeconds(15); while (-not $run.Poll(100) -and [DateTime]::UtcNow -lt $deadline) { }; Assert-True ($run.ExitCode -eq 37) 'The supervised process preserves a real nonzero exit code.' } finally { $run.Dispose() }
 Assert-True ([Sfsu.Engine.Locations]::FreeBytes($root) -gt 0) 'Native free-space measurement works on the fixture volume.'
+ $noisy=Join-Path $root 'output.ps1';[IO.File]::WriteAllText($noisy,'[Console]::Out.Write(("x"*1048576));[Console]::Error.Write(("y"*1048576));exit 7')
+ $arguments=& $module { param($path) '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '+(ConvertTo-SfsuNativeArgument $path) } $noisy
+ $run=[Sfsu.Engine.NativeRun]::new($executable,$arguments,$root,$true)
+ try {
+    $deadline=[DateTime]::UtcNow.AddSeconds(20);while (-not $run.Poll(100) -and [DateTime]::UtcNow -lt $deadline) { }
+    Assert-True ($run.ExitCode -eq 7) 'Redirected native processes drain both streams without pipe deadlock and preserve nonzero exits.'
+    Assert-True ($run.OutputText.Length -eq 262144 -and $run.ErrorText.Length -eq 262144) 'Native output capture is bounded while excess output continues to drain.'
+ } finally { $run.Dispose() }
 Assert-True ([Sfsu.Engine.Locations]::FinalDirectory($root).TrimEnd('\') -ieq $root.TrimEnd('\')) 'Final-directory resolution preserves the literal local fixture path.'
 $progress=Join-Path $root 'progress.log'; $log=Join-Path $root 'native.log'
 [IO.File]::WriteAllText($progress,"date,time,duration,totalPercentageCompleted,42`r`nnonFatalError,5`r`n",[Text.Encoding]::Unicode)

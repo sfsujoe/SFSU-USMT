@@ -6,8 +6,10 @@ Import-Module (Join-Path $PSScriptRoot 'Sfsu.Logging.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Inventory.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Launch.psm1')
 if (-not ('Sfsu.Engine.NativeRun' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'Sfsu.Engine.Native.cs') }
+if (-not ('Sfsu.Engine.PrinterDiscovery' -as [type])) { throw 'Close and restart the application to load the updated printer discovery helper.' }
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Policy.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Progress.psm1')
+. (Join-Path $PSScriptRoot 'Sfsu.Printers.ps1')
 
 function Test-SfsuMigrationCancellation($Control) {
     if ($Control -and $Control.CancelRequested) { throw [OperationCanceledException]::new('The technician cancelled the operation. Partial stores/accounts/data are preserved; no rollback is implied.') }
@@ -273,11 +275,17 @@ function Get-SfsuUserArguments([string]$Sid) {
 
 function Save-SfsuEngineManifest([string]$Path,$Data) { Write-SfsuAtomicText (Join-Path $Path 'backup.json') (ConvertTo-Json $Data -Depth 20) }
 
+function Stop-SfsuLoadedCaptureProfile($Profile) {
+    $message='Backup cannot continue because this profile is signed in or still in use:' + "`r`n`r`n" + $Profile.DisplayName + ' (' + $Profile.ProfilePath + ')' + "`r`n`r`nSign out this user, choose Refresh profiles, and try again. Locking or disconnecting the session does not sign the user out."
+    throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message),'SfsuProfileInUse',[Management.Automation.ErrorCategory]::ResourceBusy,$Profile.ProfilePath)
+}
+
 function Assert-SfsuCaptureProfile($Profile) {
     Assert-SfsuIdentityEvidence $Profile $Profile.ProfileSid
-    if ($Profile.Loaded) { throw ('Sign out the selected employee before capture so browser databases and settings are closed: '+$Profile.ProfilePath) }
+    if ($Profile.Loaded) { Stop-SfsuLoadedCaptureProfile $Profile }
     $registered=@(Get-CimInstance -ClassName Win32_UserProfile | Where-Object SID -eq $Profile.ProfileSid)
-    if ($registered.Count -ne 1 -or $registered[0].Loaded -or [IO.Path]::GetFullPath($registered[0].LocalPath).TrimEnd('\') -ine [IO.Path]::GetFullPath($Profile.ProfilePath).TrimEnd('\')) { throw 'The source profile registration/path changed or is now loaded. Refresh profiles before capture.' }
+    if ($registered.Count -eq 1 -and $registered[0].Loaded) { Stop-SfsuLoadedCaptureProfile $Profile }
+    if ($registered.Count -ne 1 -or [IO.Path]::GetFullPath($registered[0].LocalPath).TrimEnd('\') -ine [IO.Path]::GetFullPath($Profile.ProfilePath).TrimEnd('\')) { throw 'The source profile registration/path changed. Refresh profiles before capture.' }
 }
 
 function Invoke-SfsuCaptureReview {
@@ -288,10 +296,13 @@ function Invoke-SfsuCaptureReview {
         Start-SfsuLogStep $run locations
         $hostInfo=Assert-SfsuMigrationHost Backup
         $registeredProfiles=@(Get-CimInstance -ClassName Win32_UserProfile)
+        $printerReview=Get-SfsuPrinterReview
         $reviews=foreach ($profile in $Profiles) {
             Assert-SfsuCaptureProfile $profile
             $review=Get-SfsuLocationReview $profile
             $review.PackageRoot=$PackageRoot
+            $review | Add-Member NoteProperty PrinterReview $printerReview -Force
+            $review | Add-Member NoteProperty UserPrinters (Get-SfsuUserPrinterSettings $profile) -Force
             $review.OtherProfiles=@($registeredProfiles | Where-Object { $_.SID -ne $profile.ProfileSid -and -not $_.Special } | ForEach-Object LocalPath)
             if (@($review.Issues).Count) { Write-SfsuLogEvent -Run $run -StepId locations -Message 'Folder discovery notes are available for this source.' -Details (@($review.Issues) -join "`r`n") }
             $review
@@ -302,6 +313,9 @@ function Invoke-SfsuCaptureReview {
     } catch {
         Write-SfsuLogEvent -Run $run -Severity ERROR -Message $_.Exception.Message
         Complete-SfsuLogRun $run Failed 'Capture planning stopped; no capture ran.' | Out-Null
+        if ($_.FullyQualifiedErrorId -like 'SfsuProfileInUse*') {
+            return [pscustomobject]@{BlockedProfileMessage=$_.Exception.Message;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
+        }
         throw
     }
 }
@@ -328,6 +342,80 @@ function Test-SfsuMigrationRules([string]$PolicyDirectory) {
 }
 
 function Get-SfsuMigrationFreeSpace([string]$Path) { [Sfsu.Engine.Locations]::FreeBytes($Path) }
+function Get-SfsuFixedVolumeUsedBytes {
+    # Upper bound on anything ScanState can capture: it reads only local fixed
+    # volumes, so their combined used space bounds the store (including the
+    # outside-profile document search). Instant; no file scan.
+    $total=[decimal]0
+    foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+        if ($drive.DriveType -eq [IO.DriveType]::Fixed -and $drive.IsReady) { $total+=[decimal]$drive.TotalSize-[decimal]$drive.TotalFreeSpace }
+    }
+    $total
+}
+
+function Find-SfsuCompressedUserFolder([string]$ProfilePath) {
+    # NTFS-compressed folders hold more logical data than their on-disk size, so
+    # the used-space bound could undercount them. Look at fixed drive roots and
+    # their top-level folders, and the profile to three levels; skip Windows and
+    # links. Returns the first compressed folder, '?' when the walk was cut short,
+    # or '' when none was found.
+    $windows=[IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\')+'\'
+    $queue=New-Object Collections.Generic.Queue[object];$visited=0
+    foreach ($drive in [IO.DriveInfo]::GetDrives()) { if ($drive.DriveType -eq [IO.DriveType]::Fixed -and $drive.IsReady) { $queue.Enqueue(@($drive.RootDirectory,1)) } }
+    if ($ProfilePath -and [IO.Directory]::Exists($ProfilePath)) { $queue.Enqueue(@((New-Object IO.DirectoryInfo $ProfilePath),3)) }
+    while ($queue.Count) {
+        $item=$queue.Dequeue();$directory=$item[0];$depth=[int]$item[1]
+        $visited++;if ($visited -gt 20000) { return '?' }
+        try {
+            $attributes=$directory.Attributes
+            if ($attributes -band [IO.FileAttributes]::Compressed) { return $directory.FullName }
+            if ($depth -le 0) { continue }
+            foreach ($child in $directory.EnumerateDirectories()) {
+                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if (($child.FullName.TrimEnd('\')+'\').StartsWith($windows,[StringComparison]::OrdinalIgnoreCase)) { continue }
+                $queue.Enqueue(@($child,($depth-1)))
+            }
+        } catch { continue }
+    }
+    ''
+}
+
+function Get-SfsuFastSpaceCheck([string]$Destination,[string]$ProfilePath) {
+    # Passes only when free space clearly exceeds a deliberate overestimate:
+    # free >= 1.5 x used space on all fixed volumes + 5 GB, and no compressed
+    # user folders. Anything else runs the native ScanState estimate.
+    $used=Get-SfsuFixedVolumeUsedBytes
+    $free=[decimal](Get-SfsuMigrationFreeSpace $Destination)
+    $required=$used*[decimal]1.5+[decimal]5GB
+    $compressed=Find-SfsuCompressedUserFolder $ProfilePath
+    [pscustomobject]@{Passed=($used -gt 0 -and $free -ge $required -and -not $compressed);UsedBytes=$used;FreeBytes=$free;RequiredBytes=$required;Compressed=$compressed}
+}
+
+function Write-SfsuSpaceCheckEvent($Run,$Space) {
+    $details='Used on local fixed drives: '+$Space.UsedBytes+' bytes; required for fast check (1.5x + 5 GB): '+$Space.RequiredBytes+' bytes; destination available: '+$Space.FreeBytes+' bytes.'
+    if ($Space.Compressed -eq '?') { $details+=' Compressed-folder check did not finish.' } elseif ($Space.Compressed) { $details+=' Compressed folder found: '+$Space.Compressed+'.' }
+    if ($Space.Passed) { Write-SfsuLogEvent -Run $Run -StepId capture -Message 'Destination space is ample; the native size estimate was skipped.' -Details $details }
+    else { Write-SfsuLogEvent -Run $Run -StepId capture -Message 'Destination space is not clearly ample; running the native size estimate.' -Details $details }
+}
+
+function Invoke-SfsuStoreEstimate($Tools,$Current,[string]$Store,[string[]]$Common,$Run,[string]$Prefix,$Control,[string]$DisplayName) {
+    $estimate=Get-SfsuRawLogPath $Run ($Prefix+'-estimate.xml'); $estlog=Get-SfsuRawLogPath $Run ($Prefix+'-estimate.log')
+    Set-SfsuMigrationProgress $Control ('Estimating '+$DisplayName)
+    $result=Invoke-SfsuNativeTool -Tools $Tools -Name scanstate.exe -Arguments (@($Store)+$Common+@(('/p:'+$estimate),('/l:'+$estlog))) -Run $Run -StepId capture -Label 'Estimate capture size' -Log $estlog -Control $Control
+    $formatWarning=$false
+    $Current.Manifest.Engine['EstimatedStoreBytes']=0L
+    if (Test-Path -LiteralPath $estimate) {
+        Add-SfsuRawLog $Run ([IO.Path]::GetFileName($estimate)) capture
+        $estimated=Read-SfsuStoreEstimate $estimate
+        $free=Get-SfsuMigrationFreeSpace $Current.Path
+        $Current.Manifest.Engine['EstimatedStoreBytes']=$estimated; $Current.Manifest.Engine['DestinationFreeBytes']=$free
+        Write-SfsuLogEvent -Run $Run -StepId capture -Message ('Native store estimate: '+$estimated+' bytes (maximum reported cluster-size estimate); destination available: '+$free+' bytes.')
+        if ($estimated -gt 0 -and $free -lt [decimal]$estimated*1.1) { throw 'The destination lacks the native estimated store size plus a 10 percent working margin. Capture was not started.' }
+        if ($estimated -eq 0) { $formatWarning=$true; Write-SfsuLogEvent -Run $Run -StepId capture -Severity WARNING -Message 'USMT wrote an estimate but its size format was not recognized. The original estimate is retained; native disk-full handling still applies.' }
+    }
+    [pscustomobject]@{HasOutcomeWarnings=$result.HasOutcomeWarnings;HasWarnings=$result.HasWarnings;FormatWarning=$formatWarning}
+}
+
 function Read-SfsuStoreEstimate([string]$Path) {
     $settings=New-Object Xml.XmlReaderSettings; $settings.DtdProcessing='Prohibit'; $settings.XmlResolver=$null
     $reader=[Xml.XmlReader]::Create($Path,$settings); $xml=New-Object Xml.XmlDocument; $xml.XmlResolver=$null
@@ -340,9 +428,9 @@ function Read-SfsuStoreEstimate([string]$Path) {
 function Invoke-SfsuCapture {
     param([string]$PackageRoot,[object[]]$Reviews,$Control=$null)
     if (@($Reviews).Count -eq 0) { throw 'Select at least one reviewed profile.' }
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Backup -Steps @(@{Id='preflight';Title='Check all selected sources and native dependencies'},@{Id='capture';Title='Estimate and capture selected profiles'},@{Id='verify';Title='Verify all compressed stores'}) -Label 'Native USMT capture; unencrypted compressed stores; cloud uploads assumed complete.'
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Backup -Steps @(@{Id='preflight';Title='Check all selected sources and native dependencies'},@{Id='capture';Title='Estimate and capture selected profiles'},@{Id='verify';Title='Verify all compressed stores'},@{Id='printers';Title='Capture selected printers'}) -Label 'Native USMT capture; unencrypted compressed stores; cloud uploads assumed complete.'
     $paths=New-Object Collections.Generic.List[string]; $errors=New-Object Collections.Generic.List[string]
-    $backups=New-Object Collections.Generic.List[object]; $active='preflight'; $outcome='Failed'; $current=$null
+    $backups=New-Object Collections.Generic.List[object]; $active='preflight'; $outcome='Failed'; $current=$null; $blockedProfileMessage=''
     try {
         Initialize-SfsuWorkflowProgress $Control Backup @($Reviews | ForEach-Object { [string]$_.Profile.DisplayName })
         Start-SfsuLogStep $run preflight
@@ -364,6 +452,7 @@ function Invoke-SfsuCapture {
             $paths.Add($current.Path); $backups.Add($current)
             $current.Manifest.SchemaVersion=4; $current.Manifest.Status='Capturing'
             $current.Manifest['Engine']=[ordered]@{Store='Store';SourceSid=$review.Profile.ProfileSid;Architecture=$tools.Architecture;ToolVersion=$tools.Version;ToolFiles=$tools.Files;SourceOS=$hostInfo.Version;PolicyFiles=@();Policy=$null;CaptureExitCode=$null;VerifyExitCode=$null;EfsDecryptionVerified=$false;CaptureRunId=$run.RunId}
+            if ($review.PSObject.Properties['PrinterReview']) { $current.Manifest['Printers']=@{Version=3;Status='Pending';Sha256=''} }
             Save-SfsuEngineManifest $current.Path $current.Manifest
             $lease=Enter-SfsuPathGuard $current.Path
             try {
@@ -388,20 +477,17 @@ function Invoke-SfsuCapture {
                 Save-SfsuEngineManifest $current.Path $current.Manifest
                 $store=Join-Path $current.Path 'Store'
                 $common=@(Get-SfsuRuleArguments $policy)+@(Get-SfsuUserArguments $review.Profile.ProfileSid)+@('/efs:copyraw','/c','/r:2','/w:3','/v:5')
-                $estimate=Get-SfsuRawLogPath $run ($prefix+'-estimate.xml'); $estlog=Get-SfsuRawLogPath $run ($prefix+'-estimate.log')
-                Set-SfsuMigrationProgress $Control ('Estimating '+$review.Profile.DisplayName)
-                $estimatedResult=Invoke-SfsuNativeTool -Tools $tools -Name scanstate.exe -Arguments (@($store)+$common+@(('/p:'+$estimate),('/l:'+$estlog))) -Run $run -StepId capture -Label 'Estimate capture size' -Log $estlog -Control $Control
-                $planningWarnings=$planningWarnings -or $estimatedResult.HasOutcomeWarnings
-                $diagnosticWarnings=$diagnosticWarnings -or $estimatedResult.HasWarnings
                 $current.Manifest.Engine['EstimatedStoreBytes']=0L
-                if (Test-Path -LiteralPath $estimate) {
-                    Add-SfsuRawLog $run ([IO.Path]::GetFileName($estimate)) capture
-                    $estimated=Read-SfsuStoreEstimate $estimate
-                    $free=Get-SfsuMigrationFreeSpace $current.Path
-                    $current.Manifest.Engine['EstimatedStoreBytes']=$estimated; $current.Manifest.Engine['DestinationFreeBytes']=$free
-                    Write-SfsuLogEvent -Run $run -StepId capture -Message ('Native store estimate: '+$estimated+' bytes (maximum reported cluster-size estimate); destination available: '+$free+' bytes.')
-                    if ($estimated -gt 0 -and $free -lt [decimal]$estimated*1.1) { throw 'The destination lacks the native estimated store size plus a 10 percent working margin. Capture was not started.' }
-                    if ($estimated -eq 0) { $planningWarnings=$true; Write-SfsuLogEvent -Run $run -StepId capture -Severity WARNING -Message 'USMT wrote an estimate but its size format was not recognized. The original estimate is retained; native disk-full handling still applies.' }
+                Set-SfsuMigrationProgress $Control ('Checking destination space for '+$review.Profile.DisplayName)
+                $space=Get-SfsuFastSpaceCheck $current.Path $review.Profile.ProfilePath
+                Write-SfsuSpaceCheckEvent $run $space
+                if ($space.Passed) {
+                    $current.Manifest.Engine['SpaceCheck']='FastUpperBound';$current.Manifest.Engine['DestinationFreeBytes']=[long]$space.FreeBytes;$current.Manifest.Engine['SpaceUpperBoundBytes']=[long]$space.UsedBytes
+                } else {
+                    $current.Manifest.Engine['SpaceCheck']='NativeEstimate'
+                    $estimatedResult=Invoke-SfsuStoreEstimate $tools $current $store $common $run $prefix $Control $review.Profile.DisplayName
+                    $planningWarnings=$planningWarnings -or $estimatedResult.HasOutcomeWarnings -or $estimatedResult.FormatWarning
+                    $diagnosticWarnings=$diagnosticWarnings -or $estimatedResult.HasWarnings
                 }
                 $current.Manifest.Engine['CaptureWarnings']=$planningWarnings
                 $current.Manifest.Engine['DiagnosticWarnings']=$diagnosticWarnings
@@ -419,10 +505,23 @@ function Invoke-SfsuCapture {
             $lease=Enter-SfsuPathGuard $current.Path
             try {
                 $policy=Join-Path $current.Path 'Policy'; $store=Join-Path $current.Path 'Store'
-                # Space may have changed since this profile's earlier estimate.
+                $common=@(Get-SfsuRuleArguments $policy)+@(Get-SfsuUserArguments $review.Profile.ProfileSid)+@('/efs:copyraw','/c','/r:2','/w:3','/v:5')
+                # Space may have changed since this profile's earlier check (for
+                # example, earlier stores in this batch). A fast-bound pass is
+                # re-checked; if it no longer clearly fits, the native estimate runs now.
+                if ($current.Manifest.Engine.Contains('SpaceCheck') -and $current.Manifest.Engine['SpaceCheck'] -eq 'FastUpperBound') {
+                    $space=Get-SfsuFastSpaceCheck $current.Path $review.Profile.ProfilePath
+                    if (-not $space.Passed) {
+                        Write-SfsuSpaceCheckEvent $run $space
+                        $current.Manifest.Engine['SpaceCheck']='NativeEstimate'
+                        $estimatedResult=Invoke-SfsuStoreEstimate $tools $current $store $common $run $prefix $Control $review.Profile.DisplayName
+                        if ($estimatedResult.HasOutcomeWarnings -or $estimatedResult.FormatWarning) { $current.Manifest.Engine['CaptureWarnings']=$true }
+                        if ($estimatedResult.HasWarnings) { $current.Manifest.Engine['DiagnosticWarnings']=$true }
+                        Save-SfsuEngineManifest $current.Path $current.Manifest
+                    }
+                }
                 $free=Get-SfsuMigrationFreeSpace $current.Path; $estimated=$current.Manifest.Engine.EstimatedStoreBytes
                 if ($estimated -gt 0 -and $free -lt [decimal]$estimated*1.1) { throw 'The destination lacks the native estimated store size plus a 10 percent working margin. Capture was not started.' }
-                $common=@(Get-SfsuRuleArguments $policy)+@(Get-SfsuUserArguments $review.Profile.ProfileSid)+@('/efs:copyraw','/c','/r:2','/w:3','/v:5')
                 $log=Get-SfsuRawLogPath $run ($prefix+'-scanstate.log'); $progress=Get-SfsuRawLogPath $run ($prefix+'-scan-progress.log'); $list=Get-SfsuRawLogPath $run ($prefix+'-files.txt')
                 $captured=Invoke-SfsuNativeTool -Tools $tools -Name scanstate.exe -Arguments (@($store)+$common+@(('/l:'+$log),('/progress:'+$progress),('/listfiles:'+$list))) -Run $run -StepId capture -Label ('Capturing '+$review.Profile.DisplayName+' ('+$index+'/'+$Reviews.Count+')') -Log $log -Progress $progress -Control $Control
                 $current.Manifest.Engine.CaptureExitCode=$captured.ExitCode
@@ -459,12 +558,17 @@ function Invoke-SfsuCapture {
             } finally { if ($hold) { $hold.Dispose() }; $lease.Dispose() }
         }
         Complete-SfsuLogStep $run verify Passed 'Store verification ended; detailed evidence and limitations are retained.'
+        $active='printers';Start-SfsuLogStep $run printers
+        Set-SfsuWorkflowStage $Control Printers 0 'Capturing selected printers'
+        $printerWarnings=Save-SfsuPrinterCapture $Reviews $backups $run $Control
+        Complete-SfsuLogStep $run printers Passed 'Printer capture results recorded separately from USMT store integrity.'
         Set-SfsuWorkflowStage $Control Finalizing 0 'Finalizing reports'
         $outcome='Completed'
-        if (@($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
+        if ($printerWarnings -or @($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
         Complete-SfsuLogRun $run Completed 'Capture finished; native results, profile-file inclusion and store-integrity checks are recorded.' | Out-Null
     } catch {
         $cancelled=$_.Exception -is [OperationCanceledException]; $outcome='Failed'; if ($cancelled) { $outcome='Cancelled' }
+        if ($_.FullyQualifiedErrorId -like 'SfsuProfileInUse*') { $blockedProfileMessage=$_.Exception.Message }
         $errors.Add($_.Exception.Message)
         foreach ($backup in $backups) {
             if (-not $backup.Manifest.HasMigrationData) { $backup.Manifest.Status=if ($cancelled) { 'CaptureCancelled' } else { 'CaptureFailed' }; try { Save-SfsuEngineManifest $backup.Path $backup.Manifest } catch { } }
@@ -476,7 +580,7 @@ function Invoke-SfsuCapture {
         Set-SfsuMigrationProgress $Control ('Capture '+$outcome)
         Complete-SfsuWorkflowProgress $Control $outcome
     }
-    [pscustomobject]@{Paths=$paths.ToArray();Errors=$errors.ToArray();Outcome=$outcome;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
+    [pscustomobject]@{Paths=$paths.ToArray();Errors=$errors.ToArray();Outcome=$outcome;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory;BlockedProfileMessage=$blockedProfileMessage}
 }
 
 function Get-SfsuDestinationProfiles { @(Get-CimInstance -ClassName Win32_UserProfile -ErrorAction Stop) }
@@ -544,7 +648,15 @@ function Get-SfsuRestorePlans {
         }
         Test-SfsuMigrationRules $policy
         [void](Assert-SfsuSafePath (Join-Path $path 'Store/USMT/USMT.MIG'))
-        $plans.Add([pscustomobject]@{Path=$path;Manifest=$manifest;ProfileSid=$sid;AccountType=$manifest.Identity.AccountType;AccountName=$name;DisplayName=$manifest.Identity.DisplayName;LocalOptions=$options;PolicyDirectory=$policy})
+        $plan=[pscustomobject]@{Path=$path;Manifest=$manifest;ProfileSid=$sid;AccountType=$manifest.Identity.AccountType;AccountName=$name;DisplayName=$manifest.Identity.DisplayName;LocalOptions=$options;PolicyDirectory=$policy;PrinterSelection=$null;PrinterReview=$null}
+        $printerError='';$savedPrinters=@()
+        try { $savedPrinters=@(Get-SfsuSavedPrinters $plan) } catch { $printerError=$_.Exception.Message }
+        if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'Failed') { $printerError='Printers were not successfully captured in this backup.' }
+        if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'CapturedWithWarnings') { $printerError='Printer capture recorded issues. Available records are listed; review the original backup report for missing endpoints/defaults or failed selections.' }
+        if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'Pending') { $printerError='Printer capture did not finish for this backup.' }
+        $plan.PrinterReview=[pscustomobject]@{Printers=$savedPrinters;Error=$printerError;Reviewed=$false}
+        if ($backup.PSObject.Properties['PrinterSelection']) { $plan.PrinterSelection=$backup.PrinterSelection }
+        $plans.Add($plan)
     }
     $plans.ToArray()
 }
@@ -563,7 +675,8 @@ function Invoke-SfsuRestorePlanning {
 
 function Invoke-SfsuRestore {
     param([string]$PackageRoot,[object[]]$Backups,$Control=$null)
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='accounts';Title='Apply and verify requested local-account settings'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
+    $script:SfsuPrinterResults=@()
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='accounts';Title='Apply and verify requested local-account settings'},@{Id='printers';Title='Restore selected printers'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
     $created=New-Object Collections.Generic.List[object]; $errors=New-Object Collections.Generic.List[string]; $active='preflight'; $outcome='Failed'; $plans=@()
     $storeGuards=New-Object Collections.Generic.List[object]; $storeStreams=New-Object Collections.Generic.List[object]
     $hasWarnings=$false
@@ -572,6 +685,10 @@ function Invoke-SfsuRestore {
         $hostInfo=Assert-SfsuMigrationHost Restore; $tools=Get-SfsuToolset $PackageRoot $hostInfo.Architecture Restore $hostInfo.Build
         Write-SfsuLogEvent -Run $run -StepId preflight -Message 'Selected native USMT toolset.' -Details (ConvertTo-Json @{Operation='Restore';HostBuild=$hostInfo.Build;Architecture=$tools.Architecture;ToolDirectory=$tools.Directory;ToolVersion=$tools.Version} -Compress)
         $plans=@(Get-SfsuRestorePlans -PackageRoot $PackageRoot -Backups $Backups -RequireOptions)
+        $printerCapabilityError=''
+        if (@($plans | Where-Object { $null -ne $_.PrinterSelection -and @($_.PrinterSelection).Count -gt 0 }).Count) {
+            try { Assert-SfsuPrinterCapabilities;$null=@(Get-SfsuPrinterInventory) } catch { $printerCapabilityError=$_.Exception.Message }
+        }
         $sizes=@(foreach ($plan in $plans) {
             $size=0.0
             foreach ($field in @('EstimatedStoreBytes','StoreLength')) { if ($plan.Manifest.Engine.PSObject.Properties[$field] -and [double]$plan.Manifest.Engine.$field -gt 0) { $size=[double]$plan.Manifest.Engine.$field; break } }
@@ -650,6 +767,16 @@ function Invoke-SfsuRestore {
             Write-SfsuCheckpoint -Run $run -StepId accounts -Status Passed -Message ('Verified '+$record.Plan.AccountName+': Enabled='+$record.Plan.LocalOptions.Enabled+'; Administrators member='+$record.Plan.LocalOptions.Administrator+'.')
         }
         Complete-SfsuLogStep $run accounts Passed 'Requested local-account settings were checked; domain-account memberships were not changed by the application.'
+        $active='printers';Start-SfsuLogStep $run printers
+        $script:SfsuPrinterResults=@()
+        Set-SfsuWorkflowStage $Control Printers 0 'Configuring selected printers'
+        foreach ($plan in $plans) { if ($plan.PrinterReview.Error) { $hasWarnings=$true;Write-SfsuPrinterResult $run 'Saved printer package' Unavailable $plan.PrinterReview.Error } }
+        if ($printerCapabilityError) {
+            $hasWarnings=$true
+            foreach ($name in @($plans | ForEach-Object { $_.PrinterSelection } | Sort-Object -Unique)) { Write-SfsuPrinterResult $run $name Unavailable $printerCapabilityError }
+        }
+        elseif (Restore-SfsuPrinters $plans $run $Control) { $hasWarnings=$true }
+        Complete-SfsuLogStep $run printers Passed 'Printer configuration results recorded.'
         $outcome='Completed'; if ($hasWarnings) { $outcome='CompletedWithWarnings' }
         Complete-SfsuLogRun $run Completed 'Restore finished; native results, profile registrations and requested account states are recorded.' | Out-Null
     } catch {
@@ -674,7 +801,7 @@ function Invoke-SfsuRestore {
         Set-SfsuMigrationProgress $Control ('Restore '+$outcome)
         Complete-SfsuWorkflowProgress $Control $outcome
     }
-    [pscustomobject]@{Outcome=$outcome;Errors=$errors.ToArray();ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
+    [pscustomobject]@{Outcome=$outcome;Errors=$errors.ToArray();ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory;PrinterResults=@($script:SfsuPrinterResults)}
 }
 
-Export-ModuleMember -Function Invoke-SfsuCaptureReview,Invoke-SfsuCapture,Invoke-SfsuRestorePlanning,Invoke-SfsuRestore,Set-SfsuCaptureLocations
+Export-ModuleMember -Function Invoke-SfsuCaptureReview,Invoke-SfsuCapture,Invoke-SfsuRestorePlanning,Invoke-SfsuRestore,Set-SfsuCaptureLocations,Get-SfsuPrinterReview,Test-SfsuPrinterAddress,Test-SfsuPrinterNeedsAddress

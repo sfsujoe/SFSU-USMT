@@ -75,15 +75,30 @@ function Initialize-SfsuSignInAssets {
     }
 }
 
+function Invoke-SfsuWindowsCredentialPrompt([IntPtr]$Owner) {
+    [Sfsu.SignIn.Native]::Prompt('Sign in to Active Directory. Use your P account.',$Owner)
+}
+
 function Read-SfsuWindowsCredential([string]$SharePath) {
-    $native=[Sfsu.SignIn.Native]::Prompt('Sign in to Active Directory. Use your P account.')
-    if ($null -eq $native) { return $null }
+    Add-Type -AssemblyName System.Windows.Forms
+    # Startup precedes the main form. A transparent, temporary owner gives
+    # Windows CredUI a parent and activation request without a second login UI.
+    $owner=New-Object Windows.Forms.Form
+    $native=$null
     try {
+        $owner.Text='SFSU USMT sign-in'; $owner.ShowInTaskbar=$false; $owner.FormBorderStyle='None'
+        $owner.StartPosition='CenterScreen'; $owner.Width=1; $owner.Height=1; $owner.Opacity=0
+        $owner.Show()
+        try { $owner.TopMost=$true; $owner.BringToFront(); $owner.Activate() }
+        finally { $owner.TopMost=$false }
+        [Windows.Forms.Application]::DoEvents()
+        $native=Invoke-SfsuWindowsCredentialPrompt $owner.Handle
+        if ($null -eq $native) { return $null }
         $login=ConvertTo-SfsuLogin $native.UserName
         $password=$native.TakePassword()
         try { return [Management.Automation.PSCredential]::new($login,$password) }
         catch { $password.Dispose(); throw }
-    } finally { $native.Dispose() }
+    } finally { if ($null -ne $native) { $native.Dispose() }; $owner.Dispose() }
 }
 
 function Connect-SfsuBootstrapShare([string]$SharePath,[Management.Automation.PSCredential]$Credential) {
@@ -219,7 +234,7 @@ $ErrorActionPreference='Stop'
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { Write-Error 'SFSU USMT requires FullLanguage PowerShell in the elevated session.' -ErrorAction Continue; exit 77 }
 if ((Get-ExecutionPolicy) -in @('Restricted','AllSigned')) { Write-Error 'Group Policy prevents loading the unsigned SFSU USMT package in the elevated session.' -ErrorAction Continue; exit 78 }
 '@
-    foreach ($name in @('Test-SfsuIdentityText','ConvertTo-SfsuLogin','Test-SfsuBootstrapEntryRead','Test-SfsuBootstrapShareRead','Initialize-SfsuSignInAssets','Read-SfsuWindowsCredential','Connect-SfsuBootstrapShare','Confirm-SfsuSignInRetry','Wait-SfsuSignInRetry','Clear-SfsuStartupSignIn','Get-SfsuStartupSignIn','Show-SfsuBootstrapFailure','Invoke-SfsuBootstrapEntry','Invoke-SfsuGuiBootstrap')) {
+    foreach ($name in @('Test-SfsuIdentityText','ConvertTo-SfsuLogin','Test-SfsuBootstrapEntryRead','Test-SfsuBootstrapShareRead','Initialize-SfsuSignInAssets','Invoke-SfsuWindowsCredentialPrompt','Read-SfsuWindowsCredential','Connect-SfsuBootstrapShare','Confirm-SfsuSignInRetry','Wait-SfsuSignInRetry','Clear-SfsuStartupSignIn','Get-SfsuStartupSignIn','Show-SfsuBootstrapFailure','Invoke-SfsuBootstrapEntry','Invoke-SfsuGuiBootstrap')) {
         $body=(Get-Item ('Function:\'+$name)).ScriptBlock.ToString()
         $code+="`r`nfunction "+$name+" {`r`n"+$body+"`r`n}`r`n"
     }

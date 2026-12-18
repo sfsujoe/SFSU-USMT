@@ -1,4 +1,4 @@
-# Loaded into the main UI scope. Passwords remain in SecureString objects only
+﻿# Loaded into the main UI scope. Passwords remain in SecureString objects only
 # for the active restore request and never enter saved plans or process arguments.
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Policy.psm1')
 function Initialize-SfsuAccountChoice($Choice) {
@@ -177,11 +177,122 @@ function Clear-SfsuRestorePasswords([object[]]$Plans) {
     }
 }
 
+function New-SfsuSignOutDialog([string]$Message) {
+    $dialog=New-Object Windows.Forms.Form; $dialog.Text='Sign out required'; $dialog.ClientSize=New-Object Drawing.Size(600,280)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font; $dialog.ControlBox=$false
+    $description=New-Object Windows.Forms.Label; $description.Text=$Message; $dialog.Controls.Add($description)
+    $ok=New-SfsuButton $dialog 'OK' 0 120; $ok.Name='PrimaryAction'; $ok.DialogResult='OK'
+    $dialog.AcceptButton=$ok; $dialog.CancelButton=$ok
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=5}) @($ok)
+    Register-SfsuThemedDialog $dialog; $dialog
+}
+
+function Show-SfsuSignOutRequired([string]$Message) {
+    $owner=$script:SfsuUi.Form
+    if ($script:SfsuUi.ProgressWindow -and -not $script:SfsuUi.ProgressWindow.IsDisposed -and $script:SfsuUi.ProgressWindow.Visible) { $owner=$script:SfsuUi.ProgressWindow }
+    $dialog=New-SfsuSignOutDialog $Message
+    try { [void]$dialog.ShowDialog($owner) } finally { $dialog.Dispose() }
+}
+
+function Get-SfsuPrinterCategoryLabel($Printer) {
+    switch ($Printer.ConnectionType) {
+        'TCPIP' { 'Network (TCP/IP)' }
+        'IPP' { 'Network (IPP)' }
+        'WSD' { 'Network (WSD)' }
+        default { 'Check device type' }
+    }
+}
+
+function New-SfsuPrinterDialog($Review,[string]$Operation) {
+    $dialog=New-Object Windows.Forms.Form;$dialog.Text='Choose printers to '+$Operation.ToLowerInvariant();$dialog.ClientSize=New-Object Drawing.Size(900,620)
+    $dialog.StartPosition='CenterParent';$dialog.Font=$script:SfsuUi.Form.Font
+    $description=New-Object Windows.Forms.Label
+    $description.Text='Choose network printers for this computer. Windows connects them without a vendor driver when the printer supports it. USB printers, software printers and print-server printers are handled separately and listed below. Clear every selection to skip printers.'
+    $dialog.Controls.Add($description)
+    $list=New-Object Windows.Forms.CheckedListBox;$list.CheckOnClick=$true;$list.HorizontalScrollbar=$true;$list.IntegralHeight=$false;$list.AccessibleName='Network printers to migrate';$dialog.Controls.Add($list)
+    $choices=@($Review.Printers | Where-Object { $_.Kind -in @('Hardware','Review') })
+    foreach ($printer in $choices) {
+        $label=$printer.Name+' | '+(Get-SfsuPrinterCategoryLabel $printer)+' | '+$printer.DriverName
+        if ($printer.Address) { $label+=' | '+$printer.Address } elseif ($Operation -eq 'Backup') { $label+=' | Address needed' }
+        # Saved restore records carry no Selected flag; offer them checked.
+        $checked=$true;if ($printer.PSObject.Properties['Selected']) { $checked=[bool]$printer.Selected }
+        [void]$list.Items.Add($label,$checked)
+    }
+    $excluded=New-Object Windows.Forms.Label
+    $notes=@()
+    $usb=@($Review.Printers | Where-Object Kind -eq 'PlugAndPlay' | ForEach-Object Name)
+    if ($usb.Count) { $notes+='USB/local (connect to the new computer; Windows installs it): '+($usb -join ', ') }
+    $software=@($Review.Printers | Where-Object Kind -eq 'Software' | ForEach-Object Name)
+    if ($software.Count) { $notes+='Software printers (not migrated): '+($software -join ', ') }
+    $connections=@($Review.Printers | Where-Object Kind -eq 'Connection' | ForEach-Object Name)
+    if ($connections.Count) { $notes+='Print-server printers of the signed-in technician (not migrated; employee print-server printers are read from the employee profile): '+($connections -join ', ') }
+    $excluded.Text=$notes -join "`r`n";$dialog.Controls.Add($excluded)
+    $drivers=New-Object Windows.Forms.CheckBox;$drivers.Text='Also save driver packages, used only for printers that cannot connect without a vendor driver'
+    $drivers.Checked=($Operation -eq 'Backup' -and $Review.PSObject.Properties['SaveDrivers'] -and [bool]$Review.SaveDrivers);$drivers.Visible=($Operation -eq 'Backup')
+    $drivers.AccessibleName='Save driver packages as a fallback';$dialog.Controls.Add($drivers)
+    $errorLabel=New-Object Windows.Forms.Label;$errorLabel.Text=$Review.Error;Initialize-SfsuAccessibleStatus $errorLabel 'Alert';$dialog.Controls.Add($errorLabel)
+    $ok=New-SfsuButton $dialog 'Use this selection' 0 180;$ok.Name='PrimaryAction'
+    $cancel=New-SfsuButton $dialog ('Cancel '+$Operation.ToLowerInvariant()) 0 160;$cancel.DialogResult='Cancel'
+    $dialog.AcceptButton=$ok;$dialog.CancelButton=$cancel
+    $dialog.Tag=[pscustomobject]@{List=$list;Choices=$choices;Selection=@();Review=$Review;SaveDrivers=$drivers}
+    $ok.Add_Click({
+        param($sender,$event)
+        $window=$sender.FindForm();$state=$window.Tag;$selected=@()
+        for ($i=0;$i -lt $state.Choices.Count;$i++) { if ($state.List.GetItemChecked($i)) { $selected+=$state.Choices[$i].Name } }
+        $state.Selection=$selected;$window.DialogResult='OK';$window.Close()
+    })
+    $layout=@(@{Control=$description;Kind='Label';Lines=3},@{Control=$list;Kind='TextArea';Lines=11},@{Control=$excluded;Kind='Label';Lines=3;HideWhenEmpty=$true})
+    if ($Operation -eq 'Backup') { $layout+=@(@{Control=$drivers;Kind='Input'}) }
+    $layout+=@(@{Control=$errorLabel;Kind='Label';Lines=3;HideWhenEmpty=$true})
+    Initialize-SfsuDialogLayout $dialog $layout @($cancel,$ok)
+    Register-SfsuThemedDialog $dialog;$dialog
+}
+
+function New-SfsuPrinterAddressDialog($Printer) {
+    $dialog=New-Object Windows.Forms.Form;$dialog.Text='Printer address needed';$dialog.ClientSize=New-Object Drawing.Size(620,330)
+    $dialog.StartPosition='CenterParent';$dialog.Font=$script:SfsuUi.Form.Font
+    $description=New-Object Windows.Forms.Label
+    $description.Text='Windows did not reveal a network address for '+$Printer.Name+' ('+$Printer.DriverName+'). Type its IP address or hostname, shown on the printer''s control panel or configuration page. Skip saves the printer without an address; it will need manual setup.'
+    $dialog.Controls.Add($description)
+    $label=New-Object Windows.Forms.Label;$label.Text='&IP address or hostname';$dialog.Controls.Add($label)
+    $addressBox=New-Object Windows.Forms.TextBox;$addressBox.MaxLength=255;$addressBox.AccessibleName='Printer IP address or hostname';$dialog.Controls.Add($addressBox)
+    $errorLabel=New-Object Windows.Forms.Label;$errorLabel.Text='';Initialize-SfsuAccessibleStatus $errorLabel 'Alert';$dialog.Controls.Add($errorLabel)
+    $ok=New-SfsuButton $dialog 'Use this address' 0 170;$ok.Name='PrimaryAction'
+    $skip=New-SfsuButton $dialog 'Skip' 0 120;$skip.DialogResult='Ignore'
+    $dialog.AcceptButton=$ok;$dialog.CancelButton=$skip
+    $dialog.Tag=[pscustomobject]@{Input=$addressBox;Error=$errorLabel;Address=''}
+    $ok.Add_Click({
+        param($sender,$event)
+        $window=$sender.FindForm();$state=$window.Tag;$value=$state.Input.Text.Trim()
+        if (-not (Test-SfsuPrinterAddress $value)) { $state.Error.Text='Enter an IP address or a hostname such as printer.example.edu, without http:// or a path.';Update-SfsuDialogLayout $window;return }
+        $state.Address=$value;$window.DialogResult='OK';$window.Close()
+    })
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$label;Kind='Label';Lines=1},@{Control=$addressBox;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}) @($skip,$ok)
+    $dialog.Add_Shown({param($sender,$event) [void]$sender.Tag.Input.Focus()})
+    Register-SfsuThemedDialog $dialog;$dialog
+}
+
 function Show-SfsuCaptureLocations([object[]]$Reviews) {
     foreach ($review in $Reviews) {
         $dialog=New-SfsuCaptureLocationDialog $review
         try { if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return } }
         finally { $dialog.Dispose() }
+    }
+    if ($Reviews.Count -and $Reviews[0].PSObject.Properties['PrinterReview']) {
+        $printerReview=$Reviews[0].PrinterReview
+        $dialog=New-SfsuPrinterDialog $printerReview Backup
+        try {
+            if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture.';return }
+            foreach ($printer in $printerReview.Printers) { $printer.Selected=($printer.Kind -in @('Hardware','Review') -and $printer.Name -in $dialog.Tag.Selection) }
+            if ($printerReview.PSObject.Properties['SaveDrivers']) { $printerReview.SaveDrivers=[bool]$dialog.Tag.SaveDrivers.Checked }
+            foreach ($printer in @($printerReview.Printers | Where-Object { $_.Selected -and (Test-SfsuPrinterNeedsAddress $_) })) {
+                $addressDialog=New-SfsuPrinterAddressDialog $printer
+                try { if ($addressDialog.ShowDialog($script:SfsuUi.Form) -eq 'OK' -and $printer.PSObject.Properties['ManualAddress']) { $printer.ManualAddress=$addressDialog.Tag.Address } }
+                finally { $addressDialog.Dispose() }
+            }
+            $printerReview.Reviewed=$true
+            foreach ($review in $Reviews) { $review.PrinterReview=$printerReview }
+        } finally { $dialog.Dispose() }
     }
     Start-SfsuUiTask 'Capture profiles' $Reviews
 }
@@ -189,6 +300,24 @@ function Show-SfsuCaptureLocations([object[]]$Reviews) {
 function Show-SfsuRestoreSettings([object[]]$Plans) {
     $started=$false
     try {
+        # One computer-level checklist, even when several employee backups share
+        # a source inventory. Source identity remains in each plan for conflict checks.
+        $printerChoices=@{};$printerErrors=@()
+        foreach ($plan in $Plans) {
+            if (-not $plan.PSObject.Properties['PrinterReview']) { continue }
+            if ($plan.PrinterReview.Error) { $printerErrors+=$plan.PrinterReview.Error }
+            foreach ($printer in $plan.PrinterReview.Printers) { if (-not $printerChoices.ContainsKey($printer.Name)) { $printerChoices[$printer.Name]=$printer } }
+        }
+        if ($printerChoices.Count -or $printerErrors.Count) {
+            $printerReview=[pscustomobject]@{Printers=@($printerChoices.Values | Sort-Object Name);Error=($printerErrors -join ' ');Reviewed=$false}
+            $dialog=New-SfsuPrinterDialog $printerReview Restore
+            try {
+                if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Restore cancelled before account/data changes.';return }
+                foreach ($plan in $Plans) {
+                    if ($plan.PSObject.Properties['PrinterReview']) { $plan.PrinterSelection=@($plan.PrinterReview.Printers | Where-Object { $_.Name -in $dialog.Tag.Selection } | ForEach-Object Name) }
+                }
+            } finally { $dialog.Dispose() }
+        }
         foreach ($plan in $Plans) {
             if ($plan.AccountType -ne 'Local') { continue }
             $dialog=New-SfsuLocalRestoreDialog $plan
@@ -206,4 +335,59 @@ function Show-SfsuRestoreSettings([object[]]$Plans) {
         $script:SfsuUi.ActiveRestorePlans=$Plans
         Start-SfsuUiTask 'Restore backups' $Plans; $started=$true
     } finally { if (-not $started) { Clear-SfsuRestorePasswords $Plans; $script:SfsuUi.ActiveRestorePlans=@() } }
+}
+
+function Get-SfsuPrinterSummaryLines([object[]]$Printers) {
+    # One line per printer outcome, most actionable first. Excluded/Captured
+    # entries are left to the report.
+    $labels=[ordered]@{
+        ManualSetup='Needs manual setup';Deferred='Not reachable - set up later';Conflict='Existing printer kept';Failed='Failed';Unavailable='Not available'
+        Configured='Set up';Reused='Already set up';Reminder='Note'
+    }
+    $lines=@()
+    foreach ($status in $labels.Keys) {
+        foreach ($item in @($Printers | Where-Object { $_.Status -eq $status } | Sort-Object Name -Unique)) {
+            $line=$labels[$status]+': '+$item.Name
+            if ($status -in @('ManualSetup','Deferred','Conflict','Failed','Unavailable','Reminder') -and $item.Details) {
+                $detail=[string]$item.Details;if ($detail.Length -gt 220) { $detail=$detail.Substring(0,217)+'...' }
+                $line+=' - '+$detail
+            }
+            $lines+=$line
+        }
+    }
+    $lines
+}
+
+function Get-SfsuPrinterSummaryCounts([object[]]$Printers) {
+    $ready=@($Printers | Where-Object { $_.Status -in @('Configured','Reused') } | Sort-Object Name -Unique).Count
+    $attention=@($Printers | Where-Object { $_.Status -in @('ManualSetup','Deferred','Conflict','Failed','Unavailable') } | Sort-Object Name -Unique).Count
+    [pscustomobject]@{Ready=$ready;Attention=$attention}
+}
+
+function New-SfsuPrinterHandoffDialog([object[]]$Printers) {
+    $dialog=New-Object Windows.Forms.Form;$dialog.Text='Printer migration summary';$dialog.ClientSize=New-Object Drawing.Size(850,490)
+    $dialog.StartPosition='CenterParent';$dialog.Font=$script:SfsuUi.Form.Font
+    $counts=Get-SfsuPrinterSummaryCounts $Printers
+    $description=New-Object Windows.Forms.Label
+    $description.Text=[string]$counts.Ready+' printer(s) set up; '+[string]$counts.Attention+' need attention. Full details are in the restore report.'
+    $dialog.Controls.Add($description)
+    $list=New-Object Windows.Forms.TextBox;$list.Multiline=$true;$list.ReadOnly=$true;$list.ScrollBars='Vertical';$list.WordWrap=$true
+    $list.Text=(@(Get-SfsuPrinterSummaryLines $Printers) -join "`r`n");$list.AccessibleName='Printer migration results';$dialog.Controls.Add($list)
+    $ok=New-SfsuButton $dialog 'OK' 0 120;$ok.Name='PrimaryAction';$ok.DialogResult='OK'
+    $dialog.AcceptButton=$ok;$dialog.CancelButton=$ok
+    $dialog.Tag=[pscustomobject]@{List=$list;Ready=$counts.Ready;Attention=$counts.Attention}
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=2},@{Control=$list;Kind='TextArea';Lines=12}) @($ok)
+    Register-SfsuThemedDialog $dialog;$dialog
+}
+
+function Show-SfsuPrinterHandoff([object[]]$Printers) {
+    # End-of-restore printer summary (no test-page confirmation step).
+    if (-not @($Printers | Where-Object { $_.Status -notin @('Excluded','Captured') }).Count) { return }
+    $dialog=New-SfsuPrinterHandoffDialog $Printers
+    $owner=$script:SfsuUi.Form
+    if ($script:SfsuUi.ProgressWindow -and -not $script:SfsuUi.ProgressWindow.IsDisposed -and $script:SfsuUi.ProgressWindow.Visible) { $owner=$script:SfsuUi.ProgressWindow }
+    try {
+        [void]$dialog.ShowDialog($owner)
+        $script:SfsuUi.Status.Text='Printers: '+[string]$dialog.Tag.Ready+' set up, '+[string]$dialog.Tag.Attention+' need attention. See the restore report for details.'
+    } finally { $dialog.Dispose() }
 }

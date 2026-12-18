@@ -1,4 +1,4 @@
-# Native-engine integration fixtures. Never executes vendor binaries, inspects
+﻿# Native-engine integration fixtures. Never executes vendor binaries, inspects
 # real profiles, binds AD, or creates/modifies a Windows account.
 [CmdletBinding()]
 param()
@@ -29,7 +29,7 @@ $reviews=@((New-Review $local),(New-Review $domain))
 & $module {
     param($root,$profiles)
     $script:FixtureRoot=$root; $script:Sources=$profiles; $script:Calls=New-Object Collections.Generic.List[object]
-    $script:Destinations=@(); $script:Accounts=@{}; $script:Mutations=New-Object Collections.Generic.List[string]
+    $script:Destinations=@(); $script:Accounts=@{}; $script:Mutations=New-Object Collections.Generic.List[string]; $script:FreshLoadedSid=''
     $script:FailName=''; $script:CancelOnCapture=$false; $script:WarnCapture=$false; $script:WarnRestore=$false; $script:WarningExitCode=0; $script:CollideName=''; $script:AccountFailure=$false; $script:EmptyFileList=$false
     $script:ToolsetRequests=New-Object Collections.Generic.List[object]
     function script:Assert-SfsuMigrationHost([string]$Operation) {
@@ -41,7 +41,7 @@ $reviews=@((New-Review $local),(New-Review $domain))
         $version='10.0.26100.9457'; if ($Operation -eq 'Backup') { $version='10.0.19041.5856' }
         [pscustomobject]@{Directory=(Join-Path $script:FixtureRoot 'Toolset');Architecture=$Architecture;Version=$version;Files=@()}
     }
-    function script:Get-CimInstance { param($ClassName); $script:Sources | ForEach-Object { [pscustomobject]@{SID=$_.ProfileSid;LocalPath=$_.ProfilePath;Loaded=$_.Loaded;Special=$false} } }
+    function script:Get-CimInstance { param($ClassName); $script:Sources | ForEach-Object { [pscustomobject]@{SID=$_.ProfileSid;LocalPath=$_.ProfilePath;Loaded=($_.Loaded -or $_.ProfileSid -eq $script:FreshLoadedSid);Special=$false} } }
     function script:Get-SfsuDestinationProfiles { $script:Destinations }
     function script:Get-SfsuDestinationProfileRoot { Join-Path $script:FixtureRoot 'Destination' }
     function script:Test-SfsuLocalAccountExists([string]$Name) { $Name -eq $script:CollideName -or $script:Accounts.ContainsKey($Name) }
@@ -89,6 +89,28 @@ $reviews=@((New-Review $local),(New-Review $domain))
         [pscustomobject]@{ExitCode=$code;HasWarnings=$warn;HasOutcomeWarnings=($code -eq 3);ErrorLines=0;WarningLines=0;NonFatalRecords=0}
     }
 } $root @($local,$domain)
+
+$originalPrinterReview=& $module { ${function:Get-SfsuPrinterReview} }
+& $module { function script:Get-SfsuPrinterReview { [pscustomobject]@{Printers=@();Error='';Reviewed=$false} } }
+try {
+    $local.Loaded=$true
+    $blockedReview=Invoke-SfsuCaptureReview -PackageRoot $root -Profiles @($local)
+    Assert-True ($blockedReview.BlockedProfileMessage.Contains($local.DisplayName) -and $blockedReview.BlockedProfileMessage.Contains($local.ProfilePath)) 'Loaded-profile planning returns the affected identity for an acknowledgement dialog.'
+    Assert-True ($blockedReview.BlockedProfileMessage -match 'Sign out.*Refresh profiles' -and (Test-Path -LiteralPath $blockedReview.ReportPath)) 'The blocked review retains a report and actionable sign-out guidance.'
+    $blockedCapture=Invoke-SfsuCapture -PackageRoot $root -Reviews @((New-Review $local))
+    Assert-True ($blockedCapture.Outcome -eq 'Failed' -and $blockedCapture.BlockedProfileMessage -and $blockedCapture.Paths.Count -eq 0 -and (& $module { $script:Calls.Count }) -eq 0) 'Loaded-profile capture returns the same structured block before reserving stores or invoking USMT.'
+    $local.Loaded=$false
+    & $module { param($sid) $script:FreshLoadedSid=$sid } $local.ProfileSid
+    $blockedReview=Invoke-SfsuCaptureReview -PackageRoot $root -Profiles @($local)
+    Assert-True ($blockedReview.BlockedProfileMessage -match 'signed in or still in use') 'Fresh profile registration detects a loaded profile even when the selected row says signed out.'
+    $blockedCapture=Invoke-SfsuCapture -PackageRoot $root -Reviews @((New-Review $local))
+    Assert-True ($blockedCapture.Outcome -eq 'Failed' -and $blockedCapture.BlockedProfileMessage -and $blockedCapture.Paths.Count -eq 0) 'The live loaded-profile recheck carries the acknowledgement request through capture finalization.'
+    $blockedEvents=[IO.File]::ReadAllText((Join-Path $blockedCapture.RunDirectory 'events.jsonl'))
+    Assert-True ($blockedEvents -match 'SfsuProfileInUse|signed in or still in use' -and $blockedEvents -match 'RunFinished') 'The sign-out blocker is retained in the finalized journal.'
+} finally {
+    $local.Loaded=$false
+    & $module { param($original) $script:FreshLoadedSid=''; ${function:Get-SfsuPrinterReview}=$original } $originalPrinterReview
+}
 
 $ruleArgs=@(& $module { Get-SfsuRuleArguments C:\rules })
 Assert-True ($ruleArgs.Count -eq 4 -and @($ruleArgs | Where-Object { $_ -like '*/i:*MigUser*' }).Count -eq 0) 'Exactly MigApp, MigDocs, campus policy and Config are separate native arguments.'
@@ -292,6 +314,41 @@ Assert-True ($cancelled.Outcome -eq 'Cancelled' -and $cancelled.Paths.Count -eq 
 Assert-True ($control.ProgressSnapshot.Outcome -eq 'Cancelled' -and $control.ProgressSnapshot.OverallPercent -lt 100) 'Cancelled engine work publishes a stopped outcome rather than a successful pie.'
 $cancelManifest=(Read-SfsuBackupManifest $cancelled.Paths[0]).Data
 Assert-True ($cancelManifest.Status -eq 'CaptureCancelled' -and -not $cancelManifest.HasMigrationData -and [IO.File]::ReadAllText($sentinel) -eq 'preserve source') 'Cancelled capture keeps its evidence and leaves source content untouched.'
+# Printer stages follow verified employee data and account finalization. Native
+# printing is replaced here; detailed package behavior lives in Test-Printers.
+$printerProfile=New-Profile PrinterStage 7001
+& $module {
+    param($profile)
+    $script:Sources=@($profile);$script:CancelOnCapture=$false;$script:Calls.Clear();$script:PrinterCaptureAfterVerify=$false;$script:PrinterRestoreAfterAccounts=$false
+    function script:Save-SfsuPrinterCapture($Reviews,$Backups,$Run,$Control) {
+        $script:PrinterCaptureAfterVerify=(@($script:Calls | Where-Object Name -eq 'usmtutils.exe').Count -gt 0 -and $Backups[0].Manifest.HasMigrationData)
+        foreach ($backup in $Backups) { $backup.Manifest['Printers']=@{Version=2;Status='Failed';Sha256=''};Save-SfsuEngineManifest $backup.Path $backup.Manifest }
+        Write-SfsuPrinterResult $Run 'Synthetic printer' Failed 'Synthetic printer inventory failure.';$true
+    }
+    function script:Restore-SfsuPrinters($Plans,$Run,$Control) {
+        $script:PrinterRestoreAfterAccounts=(@($script:Calls | Where-Object Name -eq 'loadstate.exe').Count -gt 0 -and $script:Accounts['PrinterStage'].Enabled)
+        Write-SfsuPrinterResult $Run 'Synthetic printer' Failed 'Synthetic printer setup failure.';$true
+    }
+} $printerProfile
+$printerCapture=Invoke-SfsuCapture -PackageRoot $root -Reviews @((New-Review $printerProfile))
+Assert-True ($printerCapture.Outcome -eq 'CompletedWithWarnings' -and (Read-SfsuBackupManifest $printerCapture.Paths[0]).Data.HasMigrationData -and (& $module { $script:PrinterCaptureAfterVerify })) 'Printer capture follows verification; its failure preserves a usable USMT backup with a warning.'
+& $module { $script:Destinations=@();$script:Accounts=@{};$script:Calls.Clear() }
+$printerPlan=@(Invoke-SfsuRestorePlanning -PackageRoot $root -Backups @([pscustomobject]@{Path=$printerCapture.Paths[0]})).Plans
+$printerPlan[0].LocalOptions=[pscustomobject]@{Password=$secure;Enabled=$true;Administrator=$false}
+$printerRestore=Invoke-SfsuRestore -PackageRoot $root -Backups $printerPlan
+Assert-True ($printerRestore.Outcome -eq 'CompletedWithWarnings' -and (& $module { $script:PrinterRestoreAfterAccounts -and $script:Accounts['PrinterStage'].Enabled })) 'Printer restore follows apply/account finalization; printer failure does not disable a successfully restored employee.'
+& $module {
+    param($path)
+    $saved=(Read-SfsuBackupManifest $path).Data
+    $saved.Printers=[pscustomobject]@{Version=2;Status='NotSelected';Sha256=''}
+    Save-SfsuEngineManifest $path $saved
+    $script:Destinations=@();$script:Accounts=@{};$script:Calls.Clear()
+    function script:Restore-SfsuPrinters($Plans,$Run,$Control) {
+        Write-SfsuPrinterResult $Run 'Synthetic printer' Configured 'Connection and available basic defaults verified.';$false
+    }
+} $printerCapture.Paths[0]
+$cleanPrinterRestore=Invoke-SfsuRestore -PackageRoot $root -Backups $printerPlan
+Assert-True ($cleanPrinterRestore.Outcome -eq 'Completed' -and @($cleanPrinterRestore.PrinterResults | Where-Object Status -eq Configured).Count -eq 1) 'Configured printers return structured handoff results without forcing an otherwise successful restore to warnings.'
 $secure.Dispose()
 Write-Output ("PASS: $script:Assertions engine assertions on PowerShell "+$PSVersionTable.PSVersion)
 Write-Output ('Validation artifacts: '+$root)

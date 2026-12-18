@@ -1,4 +1,4 @@
-// Windows PowerShell 5.1 / .NET Framework. No credentials enter command lines.
+﻿// Windows PowerShell 5.1 / .NET Framework. No credentials enter command lines.
 using System;
 using System.ComponentModel;
 using System.IO;
@@ -12,12 +12,42 @@ using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 namespace Sfsu.Engine {
+ // Read-only WSD port identity query. No generic Xcv command is exposed.
+ public static class PrinterDiscovery {
+  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct Defaults { public string DataType; public IntPtr DevMode; public uint Access; }
+  [DllImport("winspool.drv",EntryPoint="OpenPrinterW",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool OpenPort(string name,out IntPtr handle,ref Defaults defaults);
+  [DllImport("winspool.drv",EntryPoint="XcvDataW",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryPort(IntPtr handle,string command,IntPtr input,uint inputSize,[Out] byte[] output,uint outputSize,out uint needed,out uint status);
+  [DllImport("winspool.drv",SetLastError=true)] static extern bool ClosePrinter(IntPtr handle);
+  public static string ReadDeviceId(string portName) {
+   if(String.IsNullOrEmpty(portName) || portName.Length>512 || !Regex.IsMatch(portName,@"\AWSD[-:][a-zA-Z0-9_.:{}-]+\z",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant)) throw new ArgumentException("A local WSD port name is required.");
+   IntPtr handle=IntPtr.Zero; var defaults=new Defaults { Access=1 };
+   try {
+    if(!OpenPort(",XcvPort "+portName,out handle,ref defaults)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    uint size=1024;
+    for(int attempt=0;attempt<3;attempt++) {
+     byte[] data=new byte[size];uint needed,status;
+     bool ok=QueryPort(handle,"DeviceID",IntPtr.Zero,0,data,size,out needed,out status);
+     int error=ok ? (int)status : Marshal.GetLastWin32Error();
+     if(error==122 || (error==0 && needed>size)) {
+      if(needed<=size || needed>65536 || (needed&1)!=0) throw new IOException("Invalid WSD identity buffer size.");
+      size=needed;continue;
+     }
+     if(error!=0) throw new Win32Exception(error);
+     if(needed<2 || needed>size || (needed&1)!=0 || data[needed-1]!=0 || data[needed-2]!=0) throw new IOException("Invalid WSD identity response.");
+     return Encoding.Unicode.GetString(data,0,(int)needed-2);
+    }
+    throw new IOException("WSD identity response kept growing.");
+   } finally { if(handle!=IntPtr.Zero) ClosePrinter(handle); }
+  }
+ }
  // Local prevalidation only. Windows still enforces its effective policy;
  // recreated accounts have no accessible source password history to compare.
  public static class LocalPasswords {
   public const string Requirements="Use 12-256 characters and at least 3 categories: uppercase, lowercase, digits, special characters, or uncased Unicode letters. Do not include the account name or any part of the display name.";
   static readonly Regex Special=new Regex("[!\"#$%&'()*+,./:;<=>?@\\[\\]\\\\^_`{|}~\\-]",RegexOptions.CultureInvariant);
-  static readonly Regex NameParts=new Regex(@"[\s,.\-_#]+",RegexOptions.CultureInvariant);
+  // Windows complexity rules: display name is split on commas, periods, dashes, underscores, pound signs and whitespace;
+  // tokens shorter than 3 characters are ignored, and the account name is checked only when it is 3+ characters.
+  static readonly Regex NameParts=new Regex(@"[\s,.\-_#\u2010-\u2015]+",RegexOptions.CultureInvariant);
   static bool Contains(char[] candidate,string value) {
    if(String.IsNullOrEmpty(value) || value.Length>candidate.Length) return false;
    for(int start=0;start<=candidate.Length-value.Length;start++) {
@@ -45,9 +75,9 @@ namespace Sfsu.Engine {
     }
     if(count<12) return "Use at least 12 characters.";
     if((upper?1:0)+(lower?1:0)+(digit?1:0)+(special?1:0)+(uncased?1:0)<3) return "Use at least 3 character categories: uppercase, lowercase, digits, special characters, or uncased Unicode letters.";
-    if(Contains(candidate,accountName)) return "The password must not contain the account name (ignoring case).";
+    if(accountName!=null && accountName.Length>=3 && Contains(candidate,accountName)) return "The password must not contain the account name (ignoring case).";
     foreach(string part in NameParts.Split(displayName ?? "")) {
-     if(Contains(candidate,part)) return "The password must not contain a display-name part (ignoring case).";
+     if(part.Length>=3 && Contains(candidate,part)) return "The password must not contain a display-name part (ignoring case).";
     }
     return "";
    } finally { Array.Clear(candidate,0,candidate.Length); if(secret!=IntPtr.Zero) Marshal.ZeroFreeGlobalAllocUnicode(secret); }
@@ -86,27 +116,53 @@ namespace Sfsu.Engine {
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   IntPtr job=IntPtr.Zero, process=IntPtr.Zero;
+  System.IO.Pipes.AnonymousPipeServerStream outputPipe,errorPipe;
+  System.Threading.Tasks.Task<string> outputTask,errorTask;
+  static string CaptureText(Stream stream) {
+   var text=new StringBuilder(); var buffer=new char[4096];
+   try { using(var reader=new StreamReader(stream,Encoding.Default,true)) { int count; while((count=reader.Read(buffer,0,buffer.Length))>0) { int keep=Math.Min(count,262144-text.Length); if(keep>0) text.Append(buffer,0,keep); } } }
+   catch(IOException) { } catch(ObjectDisposedException) { }
+   return text.ToString();
+  }
+  static string Captured(System.Threading.Tasks.Task<string> task) { if(task==null) return ""; return task.Wait(5000) ? task.Result : "[Output drain incomplete]"; }
+  public string OutputText { get { return Captured(outputTask); } }
+  public string ErrorText { get { return Captured(errorTask); } }
   public readonly uint Pid;
-  public NativeRun(string executable,string arguments,string directory) {
+  public NativeRun(string executable,string arguments,string directory) : this(executable,arguments,directory,false) { }
+  public NativeRun(string executable,string arguments,string directory,bool captureOutput) {
    ProcessInfo pi=new ProcessInfo();
+   System.IO.Pipes.AnonymousPipeServerStream inputPipe=null;
    try {
     job=CreateJobObject(IntPtr.Zero,null); if(job==IntPtr.Zero) throw new Win32Exception();
     Limits limits=new Limits(); limits.basic.flags=0x2000; // KILL_ON_JOB_CLOSE
     if(!SetInformationJobObject(job,9,ref limits,(uint)Marshal.SizeOf(typeof(Limits)))) throw new Win32Exception();
     Startup si=new Startup(); si.cb=Marshal.SizeOf(typeof(Startup));
+    if(captureOutput) {
+     outputPipe=new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.In,HandleInheritability.Inheritable);
+     errorPipe=new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.In,HandleInheritability.Inheritable);
+     inputPipe=new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.Out,HandleInheritability.Inheritable);
+     si.flags=0x100; si.output=outputPipe.ClientSafePipeHandle.DangerousGetHandle(); si.error=errorPipe.ClientSafePipeHandle.DangerousGetHandle(); si.input=inputPipe.ClientSafePipeHandle.DangerousGetHandle();
+    }
     // Suspended creation closes the race in which mighost could escape the job.
-    if(!CreateProcess(executable,new StringBuilder("\""+executable+"\" "+arguments),IntPtr.Zero,IntPtr.Zero,false,0x08000004,IntPtr.Zero,directory,ref si,out pi)) throw new Win32Exception();
+    if(!CreateProcess(executable,new StringBuilder("\""+executable+"\" "+arguments),IntPtr.Zero,IntPtr.Zero,captureOutput,0x08000004,IntPtr.Zero,directory,ref si,out pi)) throw new Win32Exception();
     process=pi.process; Pid=pi.pid;
     if(!AssignProcessToJobObject(job,process)) throw new Win32Exception();
+    if(captureOutput) {
+     outputPipe.DisposeLocalCopyOfClientHandle(); errorPipe.DisposeLocalCopyOfClientHandle(); inputPipe.DisposeLocalCopyOfClientHandle(); inputPipe.Dispose(); inputPipe=null;
+     Stream outputStream=outputPipe,errorStream=errorPipe;
+     outputTask=System.Threading.Tasks.Task.Factory.StartNew(()=>CaptureText(outputStream));
+     errorTask=System.Threading.Tasks.Task.Factory.StartNew(()=>CaptureText(errorStream));
+    }
     if(ResumeThread(pi.thread)==UInt32.MaxValue) throw new Win32Exception();
    } catch { if(process!=IntPtr.Zero) TerminateProcess(process,1223); Dispose(); throw; }
-   finally { if(pi.thread!=IntPtr.Zero) CloseHandle(pi.thread); }
+   finally { if(inputPipe!=null) inputPipe.Dispose(); if(pi.thread!=IntPtr.Zero) CloseHandle(pi.thread); }
   }
   public bool Poll(int milliseconds) { uint result=WaitForSingleObject(process,(uint)milliseconds); if(result==UInt32.MaxValue) throw new Win32Exception(); return result==0; }
   public int ExitCode { get { uint code; if(!GetExitCodeProcess(process,out code)) throw new Win32Exception(); return unchecked((int)code); } }
   public void Dispose() {
    if(job!=IntPtr.Zero) { TerminateJobObject(job,1223); CloseHandle(job); job=IntPtr.Zero; }
    if(process!=IntPtr.Zero) { WaitForSingleObject(process,5000); CloseHandle(process); process=IntPtr.Zero; }
+   if(outputPipe!=null) { outputPipe.Dispose();outputPipe=null; } if(errorPipe!=null) { errorPipe.Dispose();errorPipe=null; }
   }
  }
 
