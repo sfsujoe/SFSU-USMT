@@ -7,9 +7,11 @@ Import-Module (Join-Path $PSScriptRoot 'Sfsu.Inventory.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Launch.psm1')
 if (-not ('Sfsu.Engine.NativeRun' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'Sfsu.Engine.Native.cs') }
 if (-not ('Sfsu.Engine.PrinterDiscovery' -as [type])) { throw 'Close and restart the application to load the updated printer discovery helper.' }
+if (-not ('Sfsu.Engine.ItemSecurity' -as [type])) { throw 'Close and restart the application to load the updated permissions helper.' }
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Policy.psm1')
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Progress.psm1')
 . (Join-Path $PSScriptRoot 'Sfsu.Printers.ps1')
+. (Join-Path $PSScriptRoot 'Sfsu.OutsideProfiles.ps1')
 
 function Test-SfsuMigrationCancellation($Control) {
     if ($Control -and $Control.CancelRequested) { throw [OperationCanceledException]::new('The technician cancelled the operation. Partial stores/accounts/data are preserved; no rollback is implied.') }
@@ -297,11 +299,15 @@ function Invoke-SfsuCaptureReview {
         $hostInfo=Assert-SfsuMigrationHost Backup
         $registeredProfiles=@(Get-CimInstance -ClassName Win32_UserProfile)
         $printerReview=Get-SfsuPrinterReview
+        # One drive review for the whole run: data outside user profiles is
+        # copied once, whichever profiles are selected (D114, D117).
+        $outsideReview=Get-SfsuOutsideReview -PackageRoot $PackageRoot -ProfilePaths @($registeredProfiles | ForEach-Object LocalPath)
         $reviews=foreach ($profile in $Profiles) {
             Assert-SfsuCaptureProfile $profile
             $review=Get-SfsuLocationReview $profile
             $review.PackageRoot=$PackageRoot
             $review | Add-Member NoteProperty PrinterReview $printerReview -Force
+            $review | Add-Member NoteProperty OutsideProfiles $outsideReview -Force
             $review | Add-Member NoteProperty UserPrinters (Get-SfsuUserPrinterSettings $profile) -Force
             $review.OtherProfiles=@($registeredProfiles | Where-Object { $_.SID -ne $profile.ProfileSid -and -not $_.Special } | ForEach-Object LocalPath)
             if (@($review.Issues).Count) { Write-SfsuLogEvent -Run $run -StepId locations -Message 'Folder discovery notes are available for this source.' -Details (@($review.Issues) -join "`r`n") }
@@ -326,6 +332,16 @@ function Set-SfsuCaptureLocations {
     # dialog's primary action accepts it; there is no separate checkbox gate.
     $included=@($IncludedFolders | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $Review.Profile -Include -MustExist } | Sort-Object -Unique)
     $excluded=@($ExcludedFolders | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $Review.Profile -MustExist } | Sort-Object -Unique)
+    # A folder outside the profile is copied by Robocopy for everyone, so it must
+    # not hold anyone's profile (for example C:\Users).
+    $profiles=@($Review.Profile.ProfilePath)
+    if ($Review.PSObject.Properties['OtherProfiles']) { $profiles+=@($Review.OtherProfiles) }
+    foreach ($folder in $included) {
+        foreach ($profile in @($profiles | Where-Object { $_ })) {
+            $inner=([string]$profile).TrimEnd('\')
+            if ($inner -ine $folder -and $inner.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { throw ('Choose a folder that holds no user profiles. '+$folder+' contains '+$inner+'.') }
+        }
+    }
     $Review | Add-Member NoteProperty AdditionalInclusions $included -Force
     $Review | Add-Member NoteProperty AdditionalExclusions $excluded -Force
     $Review.Reviewed=$true
@@ -428,7 +444,7 @@ function Read-SfsuStoreEstimate([string]$Path) {
 function Invoke-SfsuCapture {
     param([string]$PackageRoot,[object[]]$Reviews,$Control=$null)
     if (@($Reviews).Count -eq 0) { throw 'Select at least one reviewed profile.' }
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Backup -Steps @(@{Id='preflight';Title='Check all selected sources and native dependencies'},@{Id='capture';Title='Estimate and capture selected profiles'},@{Id='verify';Title='Verify all compressed stores'},@{Id='printers';Title='Capture selected printers'}) -Label 'Native USMT capture; unencrypted compressed stores; cloud uploads assumed complete.'
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Backup -Steps @(@{Id='preflight';Title='Check all selected sources and native dependencies'},@{Id='capture';Title='Estimate and capture selected profiles'},@{Id='verify';Title='Verify all compressed stores'},@{Id='outside';Title='Copy data from outside user profiles'},@{Id='printers';Title='Capture selected printers'}) -Label 'Native USMT capture; unencrypted compressed stores; cloud uploads assumed complete.'
     $paths=New-Object Collections.Generic.List[string]; $errors=New-Object Collections.Generic.List[string]
     $backups=New-Object Collections.Generic.List[object]; $active='preflight'; $outcome='Failed'; $current=$null; $blockedProfileMessage=''
     try {
@@ -442,6 +458,12 @@ function Invoke-SfsuCapture {
             if (-not $review.Reviewed -or $selected.ContainsKey($review.Profile.ProfileSid)) { throw 'Every source needs location review and must appear only once.' }
             $selected[$review.Profile.ProfileSid]=$true
         }
+        $outsideReview=$null
+        if ($Reviews[0].PSObject.Properties['OutsideProfiles']) { $outsideReview=$Reviews[0].OutsideProfiles }
+        if ($null -eq $outsideReview -or -not $outsideReview.Reviewed) { throw 'Review the drives for data outside user profiles before capture.' }
+        $outsideExclusions=Get-SfsuOutsideUsmtExclusions $outsideReview
+        $backupFormat=Get-SfsuVolumeFileSystem $PackageRoot
+        if ($backupFormat -match '^FAT') { Write-SfsuLogEvent -Run $run -StepId preflight -Severity WARNING -Message ('The backup location uses '+$backupFormat+', which cannot store files of 4 GB or more. A profile backup larger than 4 GB will fail. Use an exFAT or NTFS drive.') }
         Complete-SfsuLogStep $run preflight Passed ('All sources passed. Native tool version '+$tools.Version+'; '+$tools.Architecture+'.')
         $active='capture'; Start-SfsuLogStep $run capture; $index=0
         $allProfiles=@(Get-CimInstance -ClassName Win32_UserProfile)
@@ -462,7 +484,7 @@ function Invoke-SfsuCapture {
                     try { $dest=[Sfsu.SafeFiles]::Open((Join-Path $policy $name),$true,$true); $source.CopyTo($dest); $dest.Flush($true) } finally { if ($dest) { $dest.Dispose() }; $source.Dispose() }
                 }
                 $other=@($allProfiles | Where-Object { $_.SID -ne $review.Profile.ProfileSid -and -not $_.Special } | ForEach-Object LocalPath)
-                $current.Manifest.Engine.Policy=New-SfsuMigrationPolicy -Path (Join-Path $policy 'SfsuPolicy.xml') -Review $review -PackageRoot $PackageRoot -OtherProfiles $other
+                $current.Manifest.Engine.Policy=New-SfsuMigrationPolicy -Path (Join-Path $policy 'SfsuPolicy.xml') -Review $review -PackageRoot $PackageRoot -OtherProfiles $other -OutsideExclusions $outsideExclusions
                 Write-SfsuLogEvent -Run $run -StepId capture -Message 'Included and excluded folders were reviewed.' -Details (ConvertTo-Json $current.Manifest.Engine.Policy -Depth 8)
                 $prefix='p'+$index
                 $config=Join-Path $policy 'Config.xml'
@@ -558,13 +580,26 @@ function Invoke-SfsuCapture {
             } finally { if ($hold) { $hold.Dispose() }; $lease.Dispose() }
         }
         Complete-SfsuLogStep $run verify Passed 'Store verification ended; detailed evidence and limitations are retained.'
+        # Read once for the whole run; every profile backup refers to this copy.
+        $active='outside'; Start-SfsuLogStep $run outside
+        Set-SfsuWorkflowStage $Control Transfer 0 'Copying data from outside user profiles'
+        $outsideWarnings=$false
+        try { $outsideWarnings=Invoke-SfsuOutsideCapture -OutsideReview $outsideReview -Backups $backups.ToArray() -PackageRoot $PackageRoot -ProfilePaths @($allProfiles | ForEach-Object LocalPath) -Run $run -StepId outside -Control $Control }
+        catch {
+            if ($_.Exception -is [OperationCanceledException]) { throw }
+            $outsideWarnings=$true
+            Write-SfsuCheckpoint -Run $run -StepId outside -Status Warning -Message ('Data outside user profiles was not copied: '+$_.Exception.Message) -NextAction 'The profile backups are complete and usable. Copy that data by hand or run the backup again after fixing the cause.'
+        }
+        $outsideStatus='Passed'; $outsideText='Data outside user profiles was copied once for this run.'
+        if ($outsideWarnings) { $outsideStatus='Warning'; $outsideText='Data outside user profiles was copied with problems. See the items listed in this step.' }
+        Complete-SfsuLogStep $run outside $outsideStatus $outsideText
         $active='printers';Start-SfsuLogStep $run printers
         Set-SfsuWorkflowStage $Control Printers 0 'Capturing selected printers'
         $printerWarnings=Save-SfsuPrinterCapture $Reviews $backups $run $Control
         Complete-SfsuLogStep $run printers Passed 'Printer capture results recorded separately from USMT store integrity.'
         Set-SfsuWorkflowStage $Control Finalizing 0 'Finalizing reports'
         $outcome='Completed'
-        if ($printerWarnings -or @($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
+        if ($printerWarnings -or $outsideWarnings -or @($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
         Complete-SfsuLogRun $run Completed 'Capture finished; native results, profile-file inclusion and store-integrity checks are recorded.' | Out-Null
     } catch {
         $cancelled=$_.Exception -is [OperationCanceledException]; $outcome='Failed'; if ($cancelled) { $outcome='Cancelled' }
@@ -676,7 +711,7 @@ function Invoke-SfsuRestorePlanning {
 function Invoke-SfsuRestore {
     param([string]$PackageRoot,[object[]]$Backups,$Control=$null)
     $script:SfsuPrinterResults=@()
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='accounts';Title='Apply and verify requested local-account settings'},@{Id='printers';Title='Restore selected printers'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='outside';Title='Restore data from outside user profiles'},@{Id='accounts';Title='Apply and verify requested local-account settings'},@{Id='printers';Title='Restore selected printers'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
     $created=New-Object Collections.Generic.List[object]; $errors=New-Object Collections.Generic.List[string]; $active='preflight'; $outcome='Failed'; $plans=@()
     $storeGuards=New-Object Collections.Generic.List[object]; $storeStreams=New-Object Collections.Generic.List[object]
     $hasWarnings=$false
@@ -759,6 +794,12 @@ function Invoke-SfsuRestore {
             } finally { if ($hold) { $hold.Dispose() }; $lease.Dispose() }
         }
         Complete-SfsuLogStep $run apply Passed 'Native restores ended and destination profile registrations were verified.'
+        # Restored once per computer, however many of the run's backups are chosen.
+        $active='outside'; Start-SfsuLogStep $run outside
+        Set-SfsuWorkflowStage $Control Transfer 0 'Restoring data from outside user profiles'
+        $outsideWarnings=Invoke-SfsuOutsideRestore -Plans $plans -PackageRoot $PackageRoot -Run $run -StepId outside -Control $Control
+        if ($outsideWarnings) { $hasWarnings=$true; Complete-SfsuLogStep $run outside Warning 'Data outside user profiles was restored with problems. See the items listed in this step.' }
+        else { Complete-SfsuLogStep $run outside Passed 'Data outside user profiles was handled as listed in this step.' }
         $active='accounts'; Start-SfsuLogStep $run accounts
         Set-SfsuWorkflowStage $Control Finalizing 0 'Applying final account settings and preparing reports'
         foreach ($record in $created) {
@@ -804,4 +845,4 @@ function Invoke-SfsuRestore {
     [pscustomobject]@{Outcome=$outcome;Errors=$errors.ToArray();ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory;PrinterResults=@($script:SfsuPrinterResults)}
 }
 
-Export-ModuleMember -Function Invoke-SfsuCaptureReview,Invoke-SfsuCapture,Invoke-SfsuRestorePlanning,Invoke-SfsuRestore,Set-SfsuCaptureLocations,Get-SfsuPrinterReview,Test-SfsuPrinterAddress,Test-SfsuPrinterNeedsAddress
+Export-ModuleMember -Function Get-SfsuOutsideDriveSummary,Invoke-SfsuCaptureReview,Invoke-SfsuCapture,Invoke-SfsuRestorePlanning,Invoke-SfsuRestore,Set-SfsuCaptureLocations,Get-SfsuPrinterReview,Test-SfsuPrinterAddress,Test-SfsuPrinterNeedsAddress

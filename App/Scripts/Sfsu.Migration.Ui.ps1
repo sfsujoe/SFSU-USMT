@@ -272,11 +272,53 @@ function New-SfsuPrinterAddressDialog($Printer) {
     Register-SfsuThemedDialog $dialog;$dialog
 }
 
+function New-SfsuOutsideDriveDialog($OutsideReview) {
+    # One checklist for the whole backup run (D117): data outside user profiles
+    # is copied once and shared by every selected user's backup.
+    $dialog=New-Object Windows.Forms.Form; $dialog.Text='Choose drives to copy'; $dialog.ClientSize=New-Object Drawing.Size(820,560)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font
+    $description=New-Object Windows.Forms.Label
+    $description.Text='Besides each user profile, the backup copies files and folders that people created elsewhere on these drives. They are copied once for all selected users, with their owners and permissions. Windows, program, setup and profile folders are skipped. Uncheck a drive to leave it out. Folders added in the folder review are always copied.'
+    $dialog.Controls.Add($description)
+    $list=New-Object Windows.Forms.CheckedListBox; $list.CheckOnClick=$true; $list.HorizontalScrollbar=$true; $list.IntegralHeight=$false; $list.AccessibleName='Drives to copy'; $dialog.Controls.Add($list)
+    $choices=@($OutsideReview.Drives | Where-Object { @($_.Copy).Count -gt 0 })
+    foreach ($drive in $choices) { [void]$list.Items.Add((Get-SfsuOutsideDriveSummary $drive),[bool]$drive.Selected) }
+    $notes=@()
+    $empty=@($OutsideReview.Drives | Where-Object { @($_.Copy).Count -eq 0 } | ForEach-Object { $_.Letter+':' })
+    if ($empty.Count) { $notes+='Nothing to copy on: '+($empty -join ', ') }
+    foreach ($drive in @($OutsideReview.Drives)) {
+        $skipped=@($drive.Skip | ForEach-Object Name)
+        if ($skipped.Count) { $notes+='Skipped on '+$drive.Letter+': '+($skipped -join ', ') }
+        if ($drive.Note) { $notes+=$drive.Letter+': '+$drive.Note }
+    }
+    $skippedLabel=New-Object Windows.Forms.Label; $skippedLabel.Text=$notes -join "`r`n"; $dialog.Controls.Add($skippedLabel)
+    $ok=New-SfsuButton $dialog 'Use this selection' 0 180; $ok.Name='PrimaryAction'
+    $cancel=New-SfsuButton $dialog 'Cancel backup' 0 150; $cancel.DialogResult='Cancel'
+    $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
+    $dialog.Tag=[pscustomobject]@{List=$list;Choices=$choices;Review=$OutsideReview}
+    $ok.Add_Click({
+        param($sender,$event)
+        $window=$sender.FindForm(); $state=$window.Tag
+        for ($i=0; $i -lt $state.Choices.Count; $i++) { $state.Choices[$i].Selected=$state.List.GetItemChecked($i) }
+        $state.Review.Reviewed=$true; $window.DialogResult='OK'; $window.Close()
+    })
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$list;Kind='TextArea';Lines=6},@{Control=$skippedLabel;Kind='Label';Lines=6;HideWhenEmpty=$true}) @($cancel,$ok)
+    Register-SfsuThemedDialog $dialog; $dialog
+}
+
 function Show-SfsuCaptureLocations([object[]]$Reviews) {
     foreach ($review in $Reviews) {
         $dialog=New-SfsuCaptureLocationDialog $review
         try { if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return } }
         finally { $dialog.Dispose() }
+    }
+    if ($Reviews.Count -and $Reviews[0].PSObject.Properties['OutsideProfiles']) {
+        $outside=$Reviews[0].OutsideProfiles
+        if (@($outside.Drives | Where-Object { @($_.Copy).Count -gt 0 }).Count) {
+            $dialog=New-SfsuOutsideDriveDialog $outside
+            try { if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return } }
+            finally { $dialog.Dispose() }
+        } else { $outside.Reviewed=$true }
     }
     if ($Reviews.Count -and $Reviews[0].PSObject.Properties['PrinterReview']) {
         $printerReview=$Reviews[0].PrinterReview

@@ -239,4 +239,42 @@ namespace Sfsu.Engine {
    finally { NetApiBufferFree(buffer); }
   }
  }
+
+ // Owner and permissions of files and folders outside user profiles (D115).
+ // Backup semantics honor the backup/restore rights enabled for the host, so a
+ // folder that shuts administrators out can still be read and written. Links are
+ // opened, never followed. Values are SDDL text with SIDs, never account names.
+ public static class ItemSecurity {
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+  [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetKernelObjectSecurity(SafeFileHandle handle,uint parts,byte[] buffer,int size,out int needed);
+  [DllImport("advapi32.dll",SetLastError=true)] static extern bool SetKernelObjectSecurity(SafeFileHandle handle,uint parts,byte[] buffer);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetVolumeInformation(string root,StringBuilder name,int nameSize,out uint serial,out uint length,out uint flags,StringBuilder system,int systemSize);
+  static SafeFileHandle Open(string path,uint access) {
+   string native=path.StartsWith(@"\\") ? path : @"\\?\"+path;
+   SafeFileHandle handle=CreateFile(native,access,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+   if(handle.IsInvalid) throw new Win32Exception();
+   return handle;
+  }
+  public static string Read(string path) {
+   using(SafeFileHandle handle=Open(path,0x20000)) {
+    int size; GetKernelObjectSecurity(handle,5,null,0,out size); if(size==0) throw new Win32Exception();
+    byte[] data=new byte[size]; if(!GetKernelObjectSecurity(handle,5,data,size,out size)) throw new Win32Exception();
+    return new System.Security.AccessControl.RawSecurityDescriptor(data,0).GetSddlForm(System.Security.AccessControl.AccessControlSections.Owner|System.Security.AccessControl.AccessControlSections.Access);
+   }
+  }
+  public static void Write(string path,string sddl) {
+   var saved=new System.Security.AccessControl.RawSecurityDescriptor(sddl);
+   if(saved.Owner==null || saved.DiscretionaryAcl==null) throw new InvalidOperationException("The saved owner or permissions are missing.");
+   saved.SetFlags(saved.ControlFlags|System.Security.AccessControl.ControlFlags.DiscretionaryAclAutoInheritRequired);
+   byte[] data=new byte[saved.BinaryLength]; saved.GetBinaryForm(data,0);
+   using(SafeFileHandle handle=Open(path,0xC0000)) { if(!SetKernelObjectSecurity(handle,5,data)) throw new Win32Exception(); }
+  }
+  // File system name of the volume holding a local or UNC folder, such as NTFS,
+  // exFAT or FAT32. Empty when Windows cannot tell.
+  public static string FileSystem(string root) {
+   var name=new StringBuilder(261); var system=new StringBuilder(261); uint serial,length,flags;
+   if(!GetVolumeInformation(root,name,name.Capacity,out serial,out length,out flags,system,system.Capacity)) return "";
+   return system.ToString();
+  }
+ }
 }

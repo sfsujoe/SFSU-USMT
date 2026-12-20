@@ -23,7 +23,8 @@ function New-Profile([string]$Name,[int]$Rid,[string]$Type='Local') {
     if ($Type -eq 'Domain') { $profile.AccountName=''; $profile.SfsuId='Alpha-'+$Name; $profile.SfsuIdSource='Manual' }
     $profile
 }
-function New-Review($Profile) { [pscustomobject]@{Profile=$Profile;CloudRoots=@([pscustomobject]@{Path=(Join-Path $Profile.ProfilePath 'OneDrive');Source='fixture'});BrowserRoots=@();RedirectedFolders=@();Issues=@();Reviewed=$true;AdditionalCloudRoots=@();AdditionalBrowserRoots=@()} }
+function New-OutsideReview { [pscustomobject]@{Version=1;SourceComputer='Synthetic';SystemDrive='C';Drives=@();Reviewed=$true} }
+function New-Review($Profile) { [pscustomobject]@{Profile=$Profile;CloudRoots=@([pscustomobject]@{Path=(Join-Path $Profile.ProfilePath 'OneDrive');Source='fixture'});BrowserRoots=@();RedirectedFolders=@();Issues=@();Reviewed=$true;AdditionalCloudRoots=@();AdditionalBrowserRoots=@();OutsideProfiles=(New-OutsideReview)} }
 $local=New-Profile LocalOne 1001; $domain=New-Profile DomainOne 2001 Domain
 $reviews=@((New-Review $local),(New-Review $domain))
 & $module {
@@ -88,6 +89,26 @@ $reviews=@((New-Review $local),(New-Review $domain))
         $code=0; if ($warn) { $code=$script:WarningExitCode; Write-SfsuLogEvent -Run $Run -StepId $StepId -Severity WARNING -DiagnosticOnly:($code -eq 0) -Message 'Synthetic native warning.' }
         [pscustomobject]@{ExitCode=$code;HasWarnings=$warn;HasOutcomeWarnings=($code -eq 3);ErrorLines=0;WarningLines=0;NonFatalRecords=0}
     }
+    # Robocopy, raw security and the once-per-computer marker are replaced; the
+    # fake writes a UTF-16 log like Robocopy's /UNILOG with a totals table.
+    $script:RobocopyCalls=New-Object Collections.Generic.List[object]; $script:RobocopyFailFile=$false
+    $script:Security=@{}; $script:RestoredIds=@{}
+    function script:Invoke-SfsuRobocopy {
+        param([string[]]$Arguments,[string]$Log,$Run,[string]$StepId,[string]$Label,$Control)
+        $script:RobocopyCalls.Add([pscustomobject]@{Arguments=$Arguments;Label=$Label;Step=$StepId})
+        [void][IO.Directory]::CreateDirectory($Arguments[1])
+        $failed=[int]$script:RobocopyFailFile
+        $text="-------`r`n   Started : Synthetic`r`n"
+        if ($failed) { $text+="`t2026/12/20 11:18:05 ERROR 32 (0x00000020) Copying File C:\Fixture\in use.txt`r`nThe process cannot access the file because it is being used by another process.`r`n" }
+        $text+="               Total    Copied   Skipped  Mismatch    FAILED    Extras`r`n    Dirs :         1         1         0         0         0         0`r`n   Files :         "+(1+$failed)+"         1         0         0         "+$failed+"         0`r`n   Bytes :        10        10         0         0         0         0`r`n"
+        [IO.File]::WriteAllText($Log,$text,[Text.Encoding]::Unicode)
+        Add-SfsuRawLog -Run $Run -Name ([IO.Path]::GetFileName($Log)) -StepId $StepId
+        if ($failed) { 9 } else { 1 }
+    }
+    function script:Read-SfsuItemSecurity([string]$Path) { 'O:S-1-5-21-11-22-33-1001D:AI(A;ID;FA;;;SY)(A;;0x1301bf;;;S-1-5-21-11-22-33-1003)' }
+    function script:Write-SfsuItemSecurity([string]$Path,[string]$Sddl) { $script:Security[$Path]=$Sddl }
+    function script:Get-SfsuOutsideRestoredDate([string]$Id) { if ($script:RestoredIds.ContainsKey($Id)) { $script:RestoredIds[$Id] } else { '' } }
+    function script:Set-SfsuOutsideRestoredDate([string]$Id,[string]$Value) { $script:RestoredIds[$Id]=$Value }
 } $root @($local,$domain)
 
 $originalPrinterReview=& $module { ${function:Get-SfsuPrinterReview} }
@@ -134,9 +155,13 @@ $customPolicy=New-SfsuMigrationPolicy (Join-Path $root 'custom.xml') $badReview 
 $userIncludes=@($customXml.SelectNodes('//component[@context="User"]//include/objectSet/pattern') | ForEach-Object InnerText)
 $systemIncludes=@($customXml.SelectNodes('//component[@context="System"]//include/objectSet/pattern') | ForEach-Object InnerText)
 Assert-True ($userIncludes -contains '%CSIDL_PROFILE%\Extra [*]' -and $userIncludes -contains '%CSIDL_PROFILE%\Extra\* [*]') 'In-profile inclusions cover direct files/subfolders using destination-profile relocation.'
-Assert-True ($systemIncludes -contains ($shared+' [*]') -and $systemIncludes -contains ($shared+'\* [*]') -and $userIncludes -notcontains ($shared+' [*]')) 'Outside-profile inclusions cover direct files/subfolders exactly once in System context.'
+$excludedPatterns=@($customXml.SelectNodes('//unconditionalExclude/objectSet/pattern') | ForEach-Object InnerText)
+Assert-True ($systemIncludes -notcontains ($shared+' [*]') -and $userIncludes -notcontains ($shared+' [*]') -and @($excludedPatterns | Where-Object { $_ -eq ($shared+'\* [*]') }).Count -eq 2) 'Outside-profile inclusions are left to Robocopy: USMT excludes them in both contexts instead of including them.'
+$outsidePolicy=New-SfsuMigrationPolicy (Join-Path $root 'outside.xml') $badReview (Join-Path $root 'Toolkit') @($domain.ProfilePath) -OutsideExclusions ([pscustomobject]@{Folders=@('D:\Projects','C:\Data [old]');Roots=@('C:\','D:\')})
+$outsidePatterns=@(([xml][IO.File]::ReadAllText((Join-Path $root 'outside.xml'))).SelectNodes('//unconditionalExclude/objectSet/pattern') | ForEach-Object InnerText)
+Assert-True (@($outsidePatterns | Where-Object { $_ -in @('D:\Projects\* [*]','C:\ [*]','D:\ [*]','C:\Data *old*\* [*]') }).Count -eq 8 -and $outsidePolicy.OutsideProfileRoots.Count -eq 2) 'Drive-level folders and root files Robocopy handles are excluded from USMT in both contexts; brackets become wildcards.'
 Assert-True (@($customXml.SelectNodes('//unconditionalExclude/objectSet/pattern') | Where-Object InnerText -eq ($omitted+'\* [*]')).Count -eq 2) 'Added exclusions remain unconditional in both contexts even inside an included folder.'
-Assert-True ($customPolicy.AdditionalInclusions.Count -eq 2 -and $customPolicy.AdditionalExclusions -contains $omitted -and $customPolicy.Version -eq '2026.11.26.1') 'Versioned policy evidence retains the exact added inclusion/exclusion folders.'
+Assert-True ($customPolicy.AdditionalInclusions.Count -eq 2 -and $customPolicy.AdditionalExclusions -contains $omitted -and $customPolicy.Version -eq '2026.12.20.1') 'Versioned policy evidence retains the exact added inclusion/exclusion folders.'
 $folderList=Get-SfsuCaptureFolderPolicy $badReview (Join-Path $root 'Toolkit') @($domain.ProfilePath)
 Assert-True ($folderList.DisplayExcludedFolders -contains $omitted -and $folderList.DisplayExcludedFolders -contains $domain.ProfilePath -and $folderList.DisplayExcludedFolders -contains (Join-Path $root 'Toolkit') -and $folderList.DisplayExcludedFolders -contains (Join-Path $local.ProfilePath 'AppData\Local\Temp')) 'The displayed exclusion model includes added folders, other profiles, toolkit and resolved temporary directories.'
 Set-SfsuCaptureLocations $reviews[0] -IncludedFolders @($shared,$extra) -ExcludedFolders @($omitted) | Out-Null
@@ -213,6 +238,78 @@ Assert-True ($restoreRules.Count -eq 4 -and @($restoreRules | Where-Object { -no
 Assert-True (-not $events.Contains('Harbor-only-Password!29') -and $events.Contains('Enabled=True; Administrators member=False')) 'Reports record final account choices while excluding the password.'
 Assert-True (-not $events.Contains('EFS-file decryption') -and -not $events.Contains('"Severity":"WARNING"')) 'Clean results have no unconditional EFS/sign-in acceptance warnings.'
 Assert-True ($events.Contains('DisabledAccountCreated') -and $events.Contains('S-1-5-21-44-55-66-1001') -and $events.Contains('ProfileRegistrationConfirmed')) 'Destination SIDs and per-profile stages are durable in the run journal.'
+
+# Data outside user profiles (D114-D118): copied once per backup run by Robocopy,
+# shared by every profile backup of the run and restored once per computer.
+$manifests=@($capture.Paths | ForEach-Object { (Read-SfsuBackupManifest $_).Data })
+$outsideId=[string]$manifests[0].OutsideProfiles.Id
+Assert-True ($outsideId -match '^[0-9a-f]{32}$' -and @($manifests | Where-Object { $_.OutsideProfiles.Id -ceq $outsideId -and $_.OutsideProfiles.Status -eq 'Copied' }).Count -eq 2) 'Both profile backups of one run refer to the same single copy of outside-profile data.'
+$outsideFolder=Join-Path (Join-Path $root 'Outside Profiles') $manifests[0].OutsideProfiles.Folder
+$outsideRecord=ConvertFrom-Json ([IO.File]::ReadAllText((Join-Path $outsideFolder 'outside.json')))
+$backupCopies=@(& $module { $script:RobocopyCalls | Where-Object { $_.Label -like 'Copying*' } })
+Assert-True ($backupCopies.Count -eq 1 -and @($outsideRecord.Items).Count -eq 1 -and $outsideRecord.Items[0].Source -eq $shared -and $outsideRecord.Items[0].Origin -eq 'Added') 'A folder added outside the profile is copied once by Robocopy, not by USMT for each profile.'
+$copyArgs=@($backupCopies[0].Arguments)
+Assert-True ($copyArgs[0] -eq $shared -and @(@('/B','/COPY:DAT','/DCOPY:DAT','/R:0','/W:0','/XJ','/FFT','/NFL','/NDL','/E') | Where-Object { $copyArgs -notcontains $_ }).Count -eq 0) 'Backup copies use backup mode, data and timestamps only, no retries, no links, FAT-safe times and no per-file lines.'
+Assert-True (($copyArgs -join '|').Contains('/XF|*.exe|*.msi|*.ost|*.tmp') -and ($copyArgs -join '|').Contains('/XD|'+$omitted)) 'Robocopy respects the file-type exclusions and the reviewed folder exclusion.'
+$permissionFile=Join-Path $outsideFolder 'Permissions\1.txt'
+$permissionLines=[IO.File]::ReadAllLines($permissionFile,[Text.Encoding]::Unicode)
+Assert-True ((Get-FileHash -LiteralPath $permissionFile -Algorithm SHA256).Hash -ceq $outsideRecord.Items[0].PermissionSha256 -and $permissionLines[-1].StartsWith("`tO:S-1-5-21-11-22-33-1001") -and @($permissionLines | Where-Object { $_ -like 'Omitted*' }).Count -eq 0) 'Owners and permissions are saved in our own file by SID, the copied folder last, without excluded folders.'
+$outsideRestore=@(& $module { $script:RobocopyCalls | Where-Object Step -eq 'outside' })
+Assert-True ($outsideRestore.Count -eq 2 -and @($outsideRestore[1].Arguments) -contains '/XC' -and @($outsideRestore[1].Arguments) -contains '/XO' -and @($outsideRestore[1].Arguments) -contains '/XN' -and (& $module { $script:RestoredIds.Count }) -eq 1) 'The mixed restore copied the shared data once, kept existing files and recorded it for this computer.'
+Assert-True (@(Get-Content -LiteralPath (Join-Path $restore.RunDirectory 'events.jsonl') | ForEach-Object { ConvertFrom-Json $_ } | Where-Object { $_.StepId -eq 'outside' -and $_.Message.StartsWith('Restored '+$shared+' to '+$shared+': 1 file copied') }).Count -eq 1) 'The restore report says where the outside-profile data went.'
+& $module { $script:RobocopyCalls.Clear(); $script:Destinations=@(); $script:Accounts=@{} }
+$againRestore=Invoke-SfsuRestore -PackageRoot $root -Backups @($domainPlan)
+Assert-True ($againRestore.Outcome -eq 'Completed' -and (& $module { $script:RobocopyCalls.Count }) -eq 0 -and [IO.File]::ReadAllText((Join-Path $againRestore.RunDirectory 'events.jsonl')).Contains('was already restored on this computer')) 'A later restore of another backup from the same run does not copy the shared data again.'
+$targets=& $module {
+    function script:Test-SfsuOutsidePathExists([string]$Path) { $Path -in @('C:\Projects (from D drive)','C:\Projects (from D drive 2)') }
+    $reserved=@{}
+    @((Get-SfsuOutsideTarget ([pscustomobject]@{Kind='Folder';Drive='E';Source='E:\Data'}) 'E' 'C' $reserved),
+      (Get-SfsuOutsideTarget ([pscustomobject]@{Kind='RootFiles';Drive='E';Source='E:\'}) 'E' 'C' $reserved),
+      (Get-SfsuOutsideTarget ([pscustomobject]@{Kind='Folder';Drive='D';Source='D:\Projects'}) 'E' 'C' $reserved),
+      (Get-SfsuOutsideTarget ([pscustomobject]@{Kind='Folder';Drive='D';Source='D:\Work\Projects'}) 'E' 'C' $reserved),
+      (Get-SfsuOutsideTarget ([pscustomobject]@{Kind='RootFiles';Drive='D';Source='D:\'}) 'E' 'C' $reserved))
+    function script:Test-SfsuOutsidePathExists([string]$Path) { [IO.Directory]::Exists($Path) -or [IO.File]::Exists($Path) }
+}
+Assert-True ($targets[0] -eq 'C:\Data' -and $targets[1] -eq 'C:\') 'Items from the old Windows drive return to the same place on this Windows drive, even when the old one was not C:.'
+Assert-True ($targets[2] -eq 'C:\Projects (from D drive 3)' -and $targets[3] -eq 'C:\Projects (from D drive 4)' -and $targets[4] -eq 'C:\Root files (from D drive)') 'Second-drive items get a "(from D drive)" name, numbered past existing and already planned names.'
+$own=& $module { ConvertTo-SfsuOwnSddl 'O:S-1-5-21-1-2-3-1001D:AI(A;OICIID;FA;;;SY)(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1003)' }
+Assert-True ($own -ceq 'O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1003)') 'The top restored item keeps exactly its saved entries and stops inheriting from its new parent.'
+$skipReview=& $module {
+    param($package)
+    function script:Get-SfsuOutsideDrives { @([pscustomobject]@{Letter='C';Root='C:\';FileSystem='NTFS'},[pscustomobject]@{Letter='D';Root='D:\';FileSystem='NTFS'}) }
+    function script:Get-SfsuOutsideSystemDrive { 'C' }
+    function script:Get-SfsuOutsideRootItems([string]$Root) {
+        $normal=[IO.FileAttributes]::Directory; $hiddenSystem=[IO.FileAttributes]'Directory,Hidden,System'
+        if ($Root -eq 'C:\') { @(
+            [pscustomobject]@{Name='Windows';Path='C:\Windows';IsFolder=$true;Attributes=$normal;Length=0L},
+            [pscustomobject]@{Name='Users';Path='C:\Users';IsFolder=$true;Attributes=$normal;Length=0L},
+            [pscustomobject]@{Name='Data';Path='C:\Data';IsFolder=$true;Attributes=$normal;Length=0L},
+            [pscustomobject]@{Name='Intel';Path='C:\Intel';IsFolder=$true;Attributes=$normal;Length=0L},
+            [pscustomobject]@{Name='$Recycle.Bin';Path='C:\$Recycle.Bin';IsFolder=$true;Attributes=$hiddenSystem;Length=0L},
+            [pscustomobject]@{Name='Hidden Vendor';Path='C:\Hidden Vendor';IsFolder=$true;Attributes=$hiddenSystem;Length=0L},
+            [pscustomobject]@{Name='pagefile.sys';Path='C:\pagefile.sys';IsFolder=$false;Attributes=[IO.FileAttributes]'Hidden,System,Archive';Length=1L},
+            [pscustomobject]@{Name='notes.txt';Path='C:\notes.txt';IsFolder=$false;Attributes=[IO.FileAttributes]::Archive;Length=5L},
+            [pscustomobject]@{Name='setup.exe';Path='C:\setup.exe';IsFolder=$false;Attributes=[IO.FileAttributes]::Archive;Length=5L}) }
+        else { @(
+            [pscustomobject]@{Name='Profiles';Path='D:\Profiles';IsFolder=$true;Attributes=$normal;Length=0L},
+            [pscustomobject]@{Name='Toolkit';Path='D:\Toolkit';IsFolder=$true;Attributes=$normal;Length=0L},
+            [pscustomobject]@{Name='Projects';Path='D:\Projects';IsFolder=$true;Attributes=$normal;Length=0L}) }
+    }
+    $review=Get-SfsuOutsideReview -PackageRoot $package -ProfilePaths @('D:\Profiles\alpha')
+    $exclusions=Get-SfsuOutsideUsmtExclusions $review
+    [pscustomobject]@{Review=$review;Exclusions=$exclusions;Summary=(Get-SfsuOutsideDriveSummary $review.Drives[0])}
+} 'D:\Toolkit\Package'
+$cDrive=$skipReview.Review.Drives[0]; $dDrive=$skipReview.Review.Drives[1]
+Assert-True ((@($cDrive.Copy | ForEach-Object Name) -join '|') -eq 'Data|notes.txt' -and (@($dDrive.Copy | ForEach-Object Name) -join '|') -eq 'Projects') 'Only items an end user created are chosen: Windows, setup, profile, toolkit, hidden-system and excluded-type items are skipped.'
+Assert-True (@($cDrive.Skip | Where-Object { $_.Name -eq 'Hidden Vendor' -and $_.Reason -eq 'protected Windows item' }).Count -eq 1 -and @($dDrive.Skip | Where-Object { $_.Name -eq 'Profiles' -and $_.Reason -eq 'holds user profiles' }).Count -eq 1) 'Skipped items carry a plain reason, and a profile folder on another drive is protected.'
+Assert-True ($skipReview.Exclusions.Folders -contains 'C:\Data' -and $skipReview.Exclusions.Folders -contains 'C:\Intel' -and $skipReview.Exclusions.Folders -notcontains 'C:\Windows' -and $skipReview.Exclusions.Folders -notcontains 'C:\Users' -and $skipReview.Exclusions.Folders -notcontains 'D:\Profiles' -and $skipReview.Exclusions.Roots.Count -eq 2) 'USMT stops carrying drive-level data but keeps Windows, program settings and profile folders.'
+Assert-True ($skipReview.Summary -like 'C: (Windows drive) 1 folder: Data; 1 file at the top of the drive: notes.txt') 'The drive checklist describes what each drive would copy.'
+$log=Join-Path $root 'robocopy-sample.log'
+[IO.File]::WriteAllText($log,("`t2026/12/20 11:18:05 ERROR 32 (0x00000020) Copying File C:\Data\in use.txt`r`nThe process cannot access the file because it is being used by another process.`r`n`t2026/12/20 11:18:06 ERROR 5 (0x00000005) Copying File C:\Data\private.txt`r`nAccess is denied.`r`n               Total    Copied   Skipped  Mismatch    FAILED    Extras`r`n    Dirs :         3         3         0         0         0         0`r`n   Files :        12        10         0         0         2         0`r`n   Bytes :      2048      1024         0         0      1024         0`r`n"),[Text.Encoding]::Unicode)
+$parsed=& $module { param($path) $result=Read-SfsuRobocopyLog $path; [pscustomobject]@{Result=$result;List=@(Get-SfsuRobocopyFailureList $result)} } $log
+Assert-True ($parsed.Result.Parsed -and $parsed.Result.Files.Failed -eq 2 -and $parsed.Result.Bytes.Copied -eq 1024 -and $parsed.List[0] -eq 'C:\Data\in use.txt - another program had it open' -and $parsed.List[1] -eq 'C:\Data\private.txt - access was denied') 'Native Robocopy logs give the totals and each failed file with a plain reason.'
+$unreadable=& $module { param($path) Read-SfsuRobocopyLog $path } (Join-Path $root 'missing.log')
+Assert-True (-not $unreadable.Parsed -and $unreadable.Problem) 'A missing or unreadable log is reported as such rather than guessed.'
 
 $metadataPath=Join-Path $localPlan.Path 'backup.json'; $originalMetadata=[IO.File]::ReadAllText($metadataPath)
 try {
@@ -303,6 +400,19 @@ $nativeWarning=Invoke-SfsuCapture -PackageRoot $root -Reviews @((New-Review $nat
 Assert-True ($nativeWarning.Outcome -eq 'CompletedWithWarnings' -and (Read-SfsuBackupManifest $nativeWarning.Paths[0]).Data.Status -eq 'CapturedWithWarnings') 'Native warning exit code 3 remains CompletedWithWarnings.'
 & $module { $script:WarningExitCode=0 }
 & $module { $script:WarnCapture=$false }
+
+# A file Robocopy could not copy gives a final warning, with the file and a plain
+# reason listed in the report; the profile backup itself stays verified.
+$failedCopyProfile=New-Profile FailedCopy 6003
+$failedCopyFolder=Join-Path $root 'Outside data'; [void][IO.Directory]::CreateDirectory($failedCopyFolder)
+& $module { param($profile) $script:Sources=@($profile); $script:RobocopyFailFile=$true } $failedCopyProfile
+$failedCopyReview=New-Review $failedCopyProfile; Set-SfsuCaptureLocations $failedCopyReview -IncludedFolders @($failedCopyFolder) | Out-Null
+$failedCopy=Invoke-SfsuCapture -PackageRoot $root -Reviews @($failedCopyReview)
+$failedReport=[IO.File]::ReadAllText($failedCopy.ReportPath)
+Assert-True ($failedCopy.Outcome -eq 'CompletedWithWarnings' -and (Read-SfsuBackupManifest $failedCopy.Paths[0]).Data.Status -eq 'CapturedVerified' -and (Read-SfsuBackupManifest $failedCopy.Paths[0]).Data.OutsideProfiles.Status -eq 'CopiedWithWarnings') 'A file that could not be copied ends the backup with warnings and leaves the profile backup verified.'
+Assert-True ($failedReport.Contains('<li>C:\Fixture\in use.txt - another program had it open</li>') -and $failedReport.Contains('1 file could not be copied (listed below)')) 'The report lists the file that was not copied with a plain reason.'
+& $module { $script:RobocopyFailFile=$false }
+Assert-Throws { Set-SfsuCaptureLocations $failedCopyReview -IncludedFolders @((Join-Path $root 'Profiles')) } 'holds no user profiles' 'A folder outside the profile that contains a user profile cannot be added.'
 
 # Cancel during capture: metadata must stay non-restorable and the source sentinel
 # must remain intact. A fresh account/profile avoids folder timestamp collisions.
