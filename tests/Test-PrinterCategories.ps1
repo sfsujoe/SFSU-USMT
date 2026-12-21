@@ -134,6 +134,28 @@ $r=@{};foreach($i in $script:SfsuPrinterResults){ $r[$i.Name]=$i }
 Check ($script:IppCalls -eq 1) ("one IPP attempt after timeout: "+$script:IppCalls)
 Check ($r['RICOH MP C307'].Status -eq 'Configured' -and $r['RICOH MP C307'].Details -match 'RAW/LPR') ('timeout fallback: '+$r['RICOH MP C307'].Status+' '+$r['RICOH MP C307'].Details)
 
+# IPP port 631 and RAW 9100 filtered, IPPS on 443 reachable -> driverless IPP on https://host/ipp/print
+Check ((Get-SfsuIppCandidates $x) -contains 'https://10.0.0.7/ipp/print') 'ipps 443 candidate url'
+Check ((Get-SfsuIppCandidatePort 'https://10.0.0.7/ipp/print') -eq 443 -and (Get-SfsuIppCandidatePort 'ipps://10.0.0.7/ipp/print') -eq 631 -and (Get-SfsuIppCandidatePort 'ipps://10.0.0.7:631/ipp/print') -eq 631) 'candidate ports'
+${function:Invoke-SfsuPrinterCommand}=$origInvoke
+$script:Printers=@();$script:Ports=@();$script:Drivers=@();$script:IppTried=@()
+function Test-SfsuPrinterReachable($a,$p,$ms=0){ $a -eq '10.0.0.7' -and $p -eq 443 }
+function Invoke-SfsuPrinterCommand([string]$Command,[hashtable]$Parameters,$Control,[int]$TimeoutSeconds=120){
+  if($Command -eq 'Add-Printer' -and $Parameters.ContainsKey('IppURL')){ $script:IppTried+=$Parameters.IppURL }
+  & $origInvoke $Command $Parameters $Control }
+$plan.PrinterSelection=@('Xerox VersaLink')
+$warn5=Restore-SfsuPrinters @($plan) $null $null
+$r=@{};foreach($i in $script:SfsuPrinterResults){ $r[$i.Name]=$i }
+Check ($r['Xerox VersaLink'].Status -eq 'Configured' -and $r['Xerox VersaLink'].Details -match 'https://10\.0\.0\.7/ipp/print') ('ipps 443: '+$r['Xerox VersaLink'].Status+' '+$r['Xerox VersaLink'].Details)
+Check ($script:IppTried.Count -eq 1 -and $script:IppTried[0] -eq 'https://10.0.0.7/ipp/print') ('only the reachable candidate was tried: '+($script:IppTried -join ', '))
+
+# Nothing reachable -> Deferred message names the address and ports tried
+$script:Printers=@();$script:Ports=@()
+function Test-SfsuPrinterReachable($a,$p,$ms=0){ $false }
+$warn6=Restore-SfsuPrinters @($plan) $null $null
+$r=@{};foreach($i in $script:SfsuPrinterResults){ $r[$i.Name]=$i }
+Check ($r['Xerox VersaLink'].Status -eq 'Deferred' -and $r['Xerox VersaLink'].Details -match 'Address 10\.0\.0\.7; ports tried: 443, 631 \(IPP\), 9100') ('deferred details: '+$r['Xerox VersaLink'].Details)
+
 # Version-two compatibility: a v2 record without new fields still loads
 $v2=[ordered]@{Version=2;Printers=@([ordered]@{Name='Old';DriverName='D';PortName='IP_1.2.3.4';Monitor='TCPMON.DLL';Address='1.2.3.4';PortNumber='9100';Protocol='RAW';LprQueue='';LprByteCounting='';DeviceURL='';IppURL='';DeviceUUID='';EndpointError='';ConnectionType='Unknown';Color='';DuplexingMode='';PaperSize='';Collate='';DefaultsError='';Type='Local';Kind='Review';Reason=''})}
 $p2=Join-Path ([IO.Path]::GetTempPath()) ('v2'+[guid]::NewGuid().ToString('N'));New-Item -ItemType Directory (Join-Path $p2 'Printers') -Force | Out-Null
