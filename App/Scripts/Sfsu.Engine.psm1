@@ -332,16 +332,10 @@ function Set-SfsuCaptureLocations {
     # dialog's primary action accepts it; there is no separate checkbox gate.
     $included=@($IncludedFolders | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $Review.Profile -Include -MustExist } | Sort-Object -Unique)
     $excluded=@($ExcludedFolders | ForEach-Object { Resolve-SfsuAdditionalFolder $_ $Review.Profile -MustExist } | Sort-Object -Unique)
-    # A folder outside the profile is copied by Robocopy for everyone, so it must
-    # not hold anyone's profile (for example C:\Users).
+    # The picker checks this too; checked again here for the whole selection.
     $profiles=@($Review.Profile.ProfilePath)
     if ($Review.PSObject.Properties['OtherProfiles']) { $profiles+=@($Review.OtherProfiles) }
-    foreach ($folder in $included) {
-        foreach ($profile in @($profiles | Where-Object { $_ })) {
-            $inner=([string]$profile).TrimEnd('\')
-            if ($inner -ine $folder -and $inner.StartsWith($folder.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) { throw ('Choose a folder that holds no user profiles. '+$folder+' contains '+$inner+'.') }
-        }
-    }
+    foreach ($folder in $included) { Assert-SfsuFolderHoldsNoProfiles $folder $profiles }
     $Review | Add-Member NoteProperty AdditionalInclusions $included -Force
     $Review | Add-Member NoteProperty AdditionalExclusions $excluded -Force
     $Review.Reviewed=$true
@@ -439,6 +433,98 @@ function Read-SfsuStoreEstimate([string]$Path) {
     $sizes=@(foreach ($node in $xml.SelectNodes('//storeSize/size')) { $value=0L; if ([long]::TryParse($node.InnerText,[ref]$value) -and $value -gt 0) { $value } })
     if ($sizes.Count -eq 0) { return 0L }
     [long]($sizes | Measure-Object -Maximum).Maximum
+}
+
+# Report label for a profile: "<SFSU ID> (<Display Name>)", or whichever
+# part is known.
+function Get-SfsuProfileReportLabel($Profile) {
+    $id='';$name=''
+    if ($Profile.PSObject.Properties['SfsuId']) { $id=([string]$Profile.SfsuId).Trim() }
+    if ($Profile.PSObject.Properties['DisplayName']) { $name=([string]$Profile.DisplayName).Trim() }
+    if ($id -and $name) { return $id+' ('+$name+')' }
+    if ($id) { return $id }
+    if ($name) { return $name }
+    'the selected employee profile'
+}
+
+# Brief port text for the backup report, such as "IPP, ipp://10.0.0.5/ipp/print".
+function Get-SfsuPrinterPortSummary($Printer) {
+    $type=Get-SfsuPrinterProperty $Printer ConnectionType
+    $address=Get-SfsuPrinterProperty $Printer Address
+    $port=Get-SfsuPrinterProperty $Printer PortName
+    $text=switch ($type) {
+        'TCPIP' {
+            $protocol=Get-SfsuPrinterProperty $Printer Protocol
+            if ($protocol -eq '2') { $queue=Get-SfsuPrinterProperty $Printer LprQueue; $value='TCP/IP LPR, '+$address; if ($queue) { $value+=' queue '+$queue }; $value }
+            else { $number=Get-SfsuPrinterProperty $Printer PortNumber; $value='TCP/IP RAW, '+$address; if ($number) { $value+=':'+$number }; $value }
+        }
+        'IPP' { $url=Get-SfsuPrinterProperty $Printer IppURL; if ($url) { 'IPP, '+$url } elseif ($address) { 'IPP, '+$address } else { 'IPP' } }
+        'WSD' { if ($address) { 'WSD, '+$address } else { 'WSD' } }
+        default { if ($address) { $type+', '+$address } else { $type } }
+    }
+    if ((Get-SfsuPrinterProperty $Printer AddressSource) -eq 'Technician') { $text+=' (address typed by technician)' }
+    if (-not $address -and $port) { $text+=' (port '+$port+')' }
+    $text
+}
+
+# One line per printer captured in this run, for the printers step summary.
+function Get-SfsuCapturedPrinterLines($Reviews) {
+    $results=@($script:SfsuPrinterResults)
+    $failed=@($results | Where-Object Status -eq 'Failed' | ForEach-Object Name)
+    $captured=@($results | Where-Object { $_.Status -eq 'Captured' -and $failed -notcontains $_.Name } | ForEach-Object Name | Select-Object -Unique)
+    $lines=@();$listed=@{}
+    $review=$null;if (@($Reviews).Count -and $Reviews[0].PSObject.Properties['PrinterReview']) { $review=$Reviews[0].PrinterReview }
+    if ($review -and $review.PSObject.Properties['Printers']) {
+        foreach ($printer in @($review.Printers | Where-Object Selected)) {
+            $name=[string]$printer.Name
+            if ($captured -notcontains $name -or $listed.ContainsKey($name)) { continue }
+            $listed[$name]=$true
+            $model=Get-SfsuPrinterProperty $printer DriverName;if (-not $model) { $model='unknown' }
+            $lines+=@($name+' - Model: '+$model+'; Port: '+(Get-SfsuPrinterPortSummary $printer))
+        }
+    }
+    # Employee print-server connections travel with the user settings.
+    foreach ($name in $captured) { if (-not $listed.ContainsKey($name) -and $name -like '\\*') { $listed[$name]=$true;$lines+=@($name+' - Print-server connection; restored with the employee settings') } }
+    $lines
+}
+
+# Restore report: one line per selected printer with its port and the result.
+# Set-up printers show the new queue's port; others show the saved one.
+function Get-SfsuRestoredPrinterSummary($Plans) {
+    $results=@($script:SfsuPrinterResults | Where-Object { $_.Status -notin @('Reminder','Excluded') })
+    $names=@(@($Plans | ForEach-Object { if ($_.PSObject.Properties['PrinterSelection']) { $_.PrinterSelection } }) | Where-Object { $_ } | Select-Object -Unique)
+    $inventory=@();if (@($results | Where-Object Status -in @('Configured','Reused')).Count) { try { $inventory=@(Get-SfsuPrinterInventory) } catch { $inventory=@() } }
+    $lines=@();$done=0
+    foreach ($name in $names) {
+        $saved=$null
+        foreach ($plan in @($Plans)) {
+            if (-not $plan.PSObject.Properties['PrinterReview'] -or -not $plan.PrinterReview) { continue }
+            $match=@($plan.PrinterReview.Printers | Where-Object Name -eq $name | Select-Object -First 1)
+            if ($match.Count) { $saved=$match[0];break }
+        }
+        $last=@($results | Where-Object Name -eq $name | Select-Object -Last 1)
+        $status='';if ($last.Count) { $status=[string]$last[0].Status }
+        $current=@($inventory | Where-Object Name -eq $name | Select-Object -First 1)
+        if ($status -in @('Configured','Reused') -and $current.Count) {
+            $done++
+            $result='Set up';if ($status -eq 'Reused') { $result='Already set up (existing queue kept)' }
+            $lines+=@($name+' - '+$result+'; Port: '+(Get-SfsuPrinterPortSummary $current[0])+'; Driver: '+(Get-SfsuPrinterProperty $current[0] DriverName))
+            continue
+        }
+        $result=switch ($status) {
+            'Configured' { $done++;'Set up' }
+            'Reused' { $done++;'Already set up (existing queue kept)' }
+            'Deferred' { 'Not set up: the printer did not answer from this computer' }
+            'ManualSetup' { 'Not set up: manual setup needed' }
+            'Conflict' { 'Not set up: conflicting queue or saved details' }
+            'Unavailable' { 'Not set up: saved printer details unavailable' }
+            'Failed' { 'Not set up: failed' }
+            default { 'Not set up: no result recorded' }
+        }
+        $port='unknown';if ($saved) { $port=Get-SfsuPrinterPortSummary $saved }
+        $lines+=@($name+' - '+$result+'; Saved port: '+$port)
+    }
+    [pscustomobject]@{Lines=$lines;Selected=$names.Count;SetUp=$done}
 }
 
 function Invoke-SfsuCapture {
@@ -552,7 +638,7 @@ function Invoke-SfsuCapture {
                 $inclusion=Get-SfsuCaptureInclusion $list $review.Profile
                 $current.Manifest.Engine['Inclusion']=$inclusion
                 Add-SfsuRawLog $run ([IO.Path]::GetFileName($list)) capture
-                Write-SfsuCheckpoint -Run $run -StepId capture -Status Passed -Message ('Confirmed '+$inclusion.ProfileFileCount+' listed file(s) under the selected employee profile.') -Details (ConvertTo-Json $inclusion -Compress)
+                Write-SfsuCheckpoint -Run $run -StepId capture -Status Passed -Message ('Confirmed '+$inclusion.ProfileFileCount+' listed file(s) under '+(Get-SfsuProfileReportLabel $review.Profile)+'.') -Details (ConvertTo-Json $inclusion -Compress)
                 Save-SfsuEngineManifest $current.Path $current.Manifest
                 Complete-SfsuWorkflowStage $Control
             } finally { $lease.Dispose() }
@@ -596,7 +682,13 @@ function Invoke-SfsuCapture {
         $active='printers';Start-SfsuLogStep $run printers
         Set-SfsuWorkflowStage $Control Printers 0 'Capturing selected printers'
         $printerWarnings=Save-SfsuPrinterCapture $Reviews $backups $run $Control
-        Complete-SfsuLogStep $run printers Passed 'Printer capture results recorded separately from USMT store integrity.'
+        $printerLines=@(Get-SfsuCapturedPrinterLines $Reviews)
+        $printerText='No printers were captured.'
+        if ($printerLines.Count) {
+            $printerText='Captured '+$printerLines.Count+' printer(s).'
+            Write-SfsuCheckpoint -Run $run -StepId printers -Status Passed -Message 'Printers saved for the new computer:' -List $printerLines
+        }
+        Complete-SfsuLogStep $run printers Passed $printerText
         Set-SfsuWorkflowStage $Control Finalizing 0 'Finalizing reports'
         $outcome='Completed'
         if ($printerWarnings -or $outsideWarnings -or @($backups | Where-Object { $_.Manifest.Status -eq 'CapturedWithWarnings' }).Count) { $outcome='CompletedWithWarnings' }
@@ -817,7 +909,14 @@ function Invoke-SfsuRestore {
             foreach ($name in @($plans | ForEach-Object { $_.PrinterSelection } | Sort-Object -Unique)) { Write-SfsuPrinterResult $run $name Unavailable $printerCapabilityError }
         }
         elseif (Restore-SfsuPrinters $plans $run $Control) { $hasWarnings=$true }
-        Complete-SfsuLogStep $run printers Passed 'Printer configuration results recorded.'
+        $printerSummary=Get-SfsuRestoredPrinterSummary $plans
+        $printerText='No printers were selected for this restore.'
+        if ($printerSummary.Selected) {
+            $printerText='Set up '+$printerSummary.SetUp+' of '+$printerSummary.Selected+' selected printer(s).'
+            $printerStatus='Passed';if ($printerSummary.SetUp -lt $printerSummary.Selected) { $printerStatus='Warning' }
+            Write-SfsuCheckpoint -Run $run -StepId printers -Status $printerStatus -Message 'Printer results:' -List $printerSummary.Lines
+        }
+        Complete-SfsuLogStep $run printers Passed $printerText
         $outcome='Completed'; if ($hasWarnings) { $outcome='CompletedWithWarnings' }
         Complete-SfsuLogRun $run Completed 'Restore finished; native results, profile registrations and requested account states are recorded.' | Out-Null
     } catch {

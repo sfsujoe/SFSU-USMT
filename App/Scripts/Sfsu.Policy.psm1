@@ -203,7 +203,40 @@ function Resolve-SfsuAdditionalFolder([string]$Path,$Profile,[switch]$Include,[s
     $full=Expand-SfsuProfileLocation $Path $Profile -AllowProfileRoot:$Include
     if ($full -notmatch '^[A-Za-z]:\\' -or ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))).DriveType -ne [IO.DriveType]::Fixed) { throw 'Choose a folder on a local fixed drive.' }
     if ($MustExist -and -not [IO.Directory]::Exists($full)) { throw ('The selected folder is unavailable: '+$full) }
+    if ($Include) { Assert-SfsuIncludableFolder $full }
     $full
+}
+
+# A folder outside the profile is copied by Robocopy for everyone, so an added
+# inclusion must not hold anyone's profile (for example C:\Users). The folder
+# itself may be the selected profile: that becomes a USMT include rule.
+function Assert-SfsuFolderHoldsNoProfiles([string]$Folder,[string[]]$Profiles=@()) {
+    $outer=$Folder.TrimEnd('\')
+    foreach ($profile in @($Profiles | Where-Object { $_ })) {
+        $inner=([string]$profile).TrimEnd('\')
+        if ($inner -ine $outer -and $inner.StartsWith($outer+'\',[StringComparison]::OrdinalIgnoreCase)) { throw ('Choose a folder that holds no user profiles. '+$Folder+' contains '+$inner+'.') }
+    }
+}
+
+# An added inclusion must not be Windows or a whole program/shared-data folder.
+# Anything under Windows holds no user data. Program Files, Program Files (x86)
+# and ProgramData are refused only as a whole: an app's own subfolder there
+# can hold data worth keeping. Checked on every fixed drive, because the old
+# Windows may not be on C: or may sit beside a second copy.
+function Assert-SfsuIncludableFolder([string]$Full) {
+    $full=$Full.TrimEnd('\')
+    $root=[IO.Path]::GetPathRoot($full).TrimEnd('\')
+    $windows=@(($root+'\Windows'),[Environment]::GetFolderPath('Windows')) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    foreach ($folder in $windows) {
+        if ($full -ieq $folder -or $full.StartsWith($folder+'\',[StringComparison]::OrdinalIgnoreCase)) {
+            throw ('Windows system folders cannot be added: '+$full+'. Nothing under '+$folder+' is employee data.')
+        }
+    }
+    $whole=@('Program Files','Program Files (x86)','Program Files (Arm)','ProgramData' | ForEach-Object { $root+'\'+$_ })
+    $whole+=@([Environment]::GetFolderPath('ProgramFiles'),[Environment]::GetFolderPath('ProgramFilesX86'),[Environment]::GetFolderPath('CommonApplicationData') | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    if (@($whole | Where-Object { $_ -ieq $full }).Count) {
+        throw ('The whole '+[IO.Path]::GetFileName($full)+' folder cannot be added. Choose the subfolder of the program whose data is needed, such as '+$full+'\<program name>.')
+    }
 }
 
 function Get-SfsuCaptureFolderPolicy {
@@ -360,4 +393,4 @@ function Set-SfsuGeneratedConfig([string]$Path) {
     $defender
 }
 
-Export-ModuleMember -Function Get-SfsuLocationReview,New-SfsuMigrationPolicy,Set-SfsuGeneratedConfig,Expand-SfsuProfileLocation,Resolve-SfsuAdditionalFolder,Get-SfsuCaptureFolderPolicy
+Export-ModuleMember -Function Get-SfsuLocationReview,New-SfsuMigrationPolicy,Set-SfsuGeneratedConfig,Expand-SfsuProfileLocation,Resolve-SfsuAdditionalFolder,Assert-SfsuFolderHoldsNoProfiles,Get-SfsuCaptureFolderPolicy

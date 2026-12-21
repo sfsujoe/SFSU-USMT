@@ -138,6 +138,8 @@ function New-SfsuCaptureLocationDialog($Review) {
                 $selected=Select-SfsuCaptureFolder $window $sender.Text $state.Review.Profile.ProfilePath
                 if (-not $selected) { return }
                 $path=Resolve-SfsuAdditionalFolder $selected $state.Review.Profile -Include:$isInclude -MustExist
+                # Refuse a folder that holds user profiles (such as C:\Users) as soon as it is picked.
+                if ($isInclude) { Assert-SfsuFolderHoldsNoProfiles $path (@($state.Review.Profile.ProfilePath)+@($state.OtherProfiles)) }
                 $property=if ($isInclude) { 'AdditionalInclusions' } else { 'AdditionalExclusions' }
                 $state.Draft.$property=@(@($state.Draft.$property)+@($path) | Sort-Object -Unique)
                 Update-SfsuCaptureFolderLists $window
