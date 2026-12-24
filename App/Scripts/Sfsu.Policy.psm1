@@ -313,7 +313,8 @@ function New-SfsuMigrationPolicy {
         $rules=$document.CreateElement('rules'); [void]$role.AppendChild($rules)
         $exclude=$document.CreateElement('unconditionalExclude'); [void]$rules.AppendChild($exclude)
         $objects=$document.CreateElement('objectSet'); [void]$exclude.AppendChild($objects)
-        foreach ($extension in @('exe','msi','ost','tmp')) {
+        # Same file types as Robocopy's list in Sfsu.OutsideProfiles.ps1.
+        foreach ($extension in @('exe','msi','msp','msu','msix','msixbundle','appx','appxbundle','ost','tmp')) {
             $scriptNode=$document.CreateElement('script')
             $scriptNode.InnerText='MigXmlHelper.GenerateDrivePatterns("* [*.'+$extension+']", "Fixed")'
             [void]$objects.AppendChild($scriptNode)

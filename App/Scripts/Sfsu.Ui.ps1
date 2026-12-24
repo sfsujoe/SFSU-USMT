@@ -12,7 +12,7 @@ $script:SfsuUi = @{ Root=$packageRoot; Worker=$null; Pending=$null; Credential=$
     DirectoryLastUsedUtc=[DateTime]::MinValue; CredentialIdleMinutes=10
     ThemeId=$appearancePreference.ThemeId; TextScale=$appearancePreference.TextScale; PreferenceWarning=$appearancePreference.Warning; PreviewTheme=''; PreviewTextScale=0; Palette=$null; AppearanceSignature=''
     Dialogs=(New-Object 'Collections.Generic.List[Windows.Forms.Form]'); GridFontScale=0
-    MainLayout=[pscustomobject]@{Interactive=$false;Busy=$false;Signature=''}; MigrationControl=$null; ActiveRestorePlans=@(); CancellationDialogOpen=$false; ProgressWindow=$null }
+    MainLayout=[pscustomobject]@{Interactive=$false;Busy=$false;Signature=''}; MigrationControl=$null; ActiveRestorePlans=@(); BackupChoices=$null; CancellationDialogOpen=$false; ProgressWindow=$null }
 
 function Request-SfsuUiCancellation([bool]$CloseWhenDone=$false) {
     if ($null -eq $script:SfsuUi.Worker -or $script:SfsuUi.CancellationDialogOpen) { return }

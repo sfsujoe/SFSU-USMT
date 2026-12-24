@@ -379,8 +379,10 @@ function Save-SfsuPrinterCapture($Reviews,$Backups,$Run,$Control) {
             if ($printer.Kind -eq 'PlugAndPlay') { $reminders+=@([ordered]@{Name=[string]$printer.Name;Kind='PlugAndPlay';DriverName=[string]$printer.DriverName}) }
         }
         $inventory=@();if ($selected.Count) { $inventory=@(Get-SfsuPrinterInventory) }
+        $done=0
         foreach ($printer in $selected) {
             Test-SfsuMigrationCancellation $Control
+            Set-SfsuWorkflowPart $Control Printers ($done/$selected.Count);$done++
             try {
                 $current=@($inventory | Where-Object Name -eq $printer.Name)
                 if ($current.Count -ne 1 -or (Get-SfsuPrinterKey $printer) -cne (Get-SfsuPrinterKey $current[0])) { throw 'Printer changed since review; refresh and select it again.' }
@@ -750,11 +752,13 @@ function Restore-SfsuPrinters($Plans,$Run,$Control) {
             }
         }
         $ippSupported=$false;try { $ippSupported=Test-SfsuPrinterIppSupport } catch { $ippSupported=$false }
+        $printerTotal=@($savedPlans | ForEach-Object { @($_.Plan.PrinterSelection) } | Select-Object -Unique).Count;$printerDone=0
         foreach ($entry in $savedPlans) {
             foreach ($printer in @($entry.Printers | Where-Object { $_.Name -notin $entry.Plan.PrinterSelection })) { Write-SfsuPrinterResult $Run $printer.Name Excluded 'Not selected for this restore.' }
             foreach ($name in @($entry.Plan.PrinterSelection)) {
                 Test-SfsuMigrationCancellation $Control
                 if ($seen.ContainsKey($name)) { continue };$seen[$name]=$true
+                if ($printerTotal) { Set-SfsuWorkflowPart $Control Printers ($printerDone/$printerTotal) };$printerDone++
                 if ($conflicts.ContainsKey($name)) { $warning=$true;Write-SfsuPrinterResult $Run $name Conflict 'Selected backups contain different connection details or defaults; no version was applied.';continue }
                 $matches=@($entry.Printers | Where-Object Name -eq $name)
                 if ($matches.Count -ne 1) { $warning=$true;Write-SfsuPrinterResult $Run $name Failed 'Printer is not in the saved selection.';continue }

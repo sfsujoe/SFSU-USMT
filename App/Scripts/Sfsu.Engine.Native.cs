@@ -182,6 +182,7 @@ namespace Sfsu.Engine {
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetUserSetInfo(string server,string user,int level,ref Flags flags,out uint parameter);
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetLocalGroupAddMembers(string server,string group,int level,ref Member member,int total);
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetLocalGroupDelMembers(string server,string group,int level,ref Member member,int total);
+  [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetLocalGroupGetMembers(string server,string group,int level,out IntPtr buffer,int size,out int read,out int total,IntPtr resume);
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetUserGetLocalGroups(string server,string user,int level,uint flags,out IntPtr buffer,int size,out int read,out int total);
   [DllImport("netapi32.dll")] static extern int NetApiBufferFree(IntPtr buffer);
   [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern int RegLoadAppKey(string file,out SafeRegistryHandle key,int access,int options,int reserved);
@@ -232,6 +233,17 @@ namespace Sfsu.Engine {
     int result=member ? NetLocalGroupAddMembers(null,GroupName(groupSid),0,ref item,1) : NetLocalGroupDelMembers(null,GroupName(groupSid),0,ref item,1);
     if((member && result==1378) || (!member && result==1377)) return; Check(result,"Cannot apply local group membership");
    } finally { Marshal.FreeHGlobal(pointer); }
+  }
+  // Direct membership by SID. Level 0 returns SIDs only, so a domain account is
+  // checked without looking its name up or contacting a domain controller.
+  public static bool IsDirectMember(string accountSid,string groupSid) {
+   SecurityIdentifier wanted=new SecurityIdentifier(accountSid);
+   IntPtr buffer; int read,total; int result=NetLocalGroupGetMembers(null,GroupName(groupSid),0,out buffer,-1,out read,out total,IntPtr.Zero);
+   try {
+    Check(result,"Cannot read local group members");
+    for(int i=0;i<read;i++) if(wanted.Equals(new SecurityIdentifier(Marshal.ReadIntPtr(buffer,i*IntPtr.Size)))) return true;
+    return false;
+   } finally { if(buffer!=IntPtr.Zero) NetApiBufferFree(buffer); }
   }
   public static bool IsAdministrator(string name) {
    IntPtr buffer; int read,total; Check(NetUserGetLocalGroups(null,name,0,1,out buffer,-1,out read,out total),"Cannot verify local groups");

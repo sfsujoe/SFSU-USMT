@@ -54,8 +54,17 @@ $reviews=@((New-Review $local),(New-Review $domain))
     }
     function script:Disable-SfsuRestoreAccount([string]$Name) { $script:Accounts[$Name].Enabled=$false; $script:Mutations.Add('Disabled:'+ $Name) }
     function script:Set-SfsuRestoreAccountState($Plan,[string]$Sid) {
-        $script:Accounts[$Plan.AccountName].Enabled=$Plan.LocalOptions.Enabled; $script:Accounts[$Plan.AccountName].Administrator=$Plan.LocalOptions.Administrator
+        $script:Accounts[$Plan.AccountName].Enabled=$true; $script:Accounts[$Plan.AccountName].Administrator=$Plan.LocalOptions.Administrator
         $script:Mutations.Add('Final:'+ $Plan.AccountName)
+    }
+    # The fixture must not depend on this computer's free disk space.
+    function script:Get-SfsuFastSpaceCheck([string]$Destination,[string]$ProfilePath) { [pscustomobject]@{Passed=$false;UsedBytes=[decimal]100;FreeBytes=[decimal]100;RequiredBytes=[decimal]200;Compressed=''} }
+    # Never touches the real Administrators group of the test computer.
+    $script:DomainAdmins=New-Object Collections.Generic.List[string]; $script:DomainAdminFailure=$false
+    function script:Set-SfsuRestoreDomainAdministrator([string]$Sid,[bool]$Administrator) {
+        if ($script:DomainAdminFailure) { throw 'Synthetic membership failure.' }
+        if ($script:DomainAdmins.Contains($Sid) -eq $Administrator) { return 'Unchanged' }
+        if ($Administrator) { $script:DomainAdmins.Add($Sid); 'Added' } else { [void]$script:DomainAdmins.Remove($Sid); 'Removed' }
     }
     function script:Invoke-SfsuNativeTool {
         param($Tools,$Name,[string[]]$Arguments,$Run,$StepId,$Label,$Log='',$Progress='',$Control)
@@ -196,7 +205,10 @@ $plans=@(& $module { param($root,$backups) Get-SfsuRestorePlans $root $backups }
 $localPlan=@($plans | Where-Object AccountType -eq 'Local')[0]
 $domainPlan=@($plans | Where-Object AccountType -eq 'Domain')[0]
 $secure=[Net.NetworkCredential]::new('','Harbor-only-Password!29').SecurePassword
-foreach ($plan in $plans) { if ($plan.AccountType -eq 'Local') { $plan.LocalOptions=[pscustomobject]@{Password=$secure;Enabled=$true;Administrator=$false} } }
+foreach ($plan in $plans) { if ($plan.AccountType -eq 'Local') { $plan.LocalOptions=[pscustomobject]@{Password=$secure;Administrator=$false} } }
+$blocked=Invoke-SfsuRestore -PackageRoot $root -Backups $plans
+Assert-True ($blocked.Outcome -eq 'Failed' -and ($blocked.Errors -join ' ') -match 'domain account needs' -and (& $module { $script:Mutations.Count }) -eq 0) 'A domain account without an administrator choice stops the restore before any change.'
+$domainPlan.DomainOptions=[pscustomobject]@{Administrator=$false}
 $weak=[Net.NetworkCredential]::new('','Short!9').SecurePassword
 try {
     $localPlan.LocalOptions.Password=$weak
@@ -219,6 +231,8 @@ $blocked=Invoke-SfsuRestore -PackageRoot $root -Backups $plans
 Assert-True ($blocked.Outcome -eq 'Failed' -and (& $module { $script:Mutations.Count }) -eq 0) 'Failed pre-restore store verification prevents every account/data mutation.'
 & $module { $script:FailName='' }
 $restoreControl=[hashtable]::Synchronized(@{CancelRequested=$false;Message='';Percent=-1})
+# USMT may have carried the old computer's membership over.
+& $module { param($sid) $script:DomainAdmins.Add($sid) } $domainPlan.ProfileSid
 $restore=Invoke-SfsuRestore -PackageRoot $root -Backups $plans -Control $restoreControl
 Assert-True ($restore.Outcome -eq 'Completed' -and $restore.Errors.Count -eq 0) 'Clean synthetic mixed local/domain restore completes without routine acceptance warnings.'
 $request=& $module { $script:ToolsetRequests[$script:ToolsetRequests.Count-1] }
@@ -229,13 +243,15 @@ $calls=@(& $module { $script:Calls.ToArray() })
 $loads=@($calls | Where-Object Name -eq 'loadstate.exe')
 Assert-True ($loads.Count -eq 2 -and @($loads | Where-Object { $_.Arguments -match '^/mu:' }).Count -eq 1) 'Only local recreation uses a same-name local mapping; domain identity has no remapping.'
 Assert-True (@($loads.Arguments | Where-Object { $_ -match '^/(lac|lae|md)(:|$)' -or $_.Contains('Harbor-only-Password') }).Count -eq 0) 'No password, /lac, /lae or different-domain mapping enters LoadState arguments.'
-Assert-True ((& $module { $script:Accounts['LocalOne'].Enabled }) -and -not (& $module { $script:Accounts['LocalOne'].Administrator })) 'Per-account enabled and standard-user choices are applied after restoration.'
+Assert-True ((& $module { $script:Accounts['LocalOne'].Enabled }) -and -not (& $module { $script:Accounts['LocalOne'].Administrator })) 'Local accounts are always enabled and standard-user choices are applied after restoration.'
+Assert-True ((& $module { $script:DomainAdmins.Count }) -eq 0) 'An unchecked domain account loses an administrator membership carried over by USMT.'
 $events=[IO.File]::ReadAllText((Join-Path $restore.RunDirectory 'events.jsonl'))
 Assert-True ($events.Contains('CaptureToolVersion') -and $events.Contains('10.0.19041.5856') -and $events.Contains('RestoreToolVersion') -and $events.Contains('10.0.26100.9457')) 'Cross-build restore is allowed and journals capture/restore versions separately.'
 $localLoad=@($loads | Where-Object { $_.Arguments -match '^/mu:' })[0]
 $restoreRules=@($localLoad.Arguments | Where-Object { $_ -match '^/(i|config):' })
 Assert-True ($restoreRules.Count -eq 4 -and @($restoreRules | Where-Object { -not $_.Contains($localPlan.PolicyDirectory) }).Count -eq 0) 'Cross-build restore keeps the exact saved policy directory instead of using replacement toolset XML.'
 Assert-True (-not $events.Contains('Harbor-only-Password!29') -and $events.Contains('Enabled=True; Administrators member=False')) 'Reports record final account choices while excluding the password.'
+Assert-True ($events.Contains('Administrator of this computer: No.') -and $events.Contains('was in the Administrators group after the data restore and was removed')) 'The report records the domain administrator choice and the removal.'
 Assert-True (-not $events.Contains('EFS-file decryption') -and -not $events.Contains('"Severity":"WARNING"')) 'Clean results have no unconditional EFS/sign-in acceptance warnings.'
 Assert-True ($events.Contains('DisabledAccountCreated') -and $events.Contains('S-1-5-21-44-55-66-1001') -and $events.Contains('ProfileRegistrationConfirmed')) 'Destination SIDs and per-profile stages are durable in the run journal.'
 
@@ -250,7 +266,7 @@ $backupCopies=@(& $module { $script:RobocopyCalls | Where-Object { $_.Label -lik
 Assert-True ($backupCopies.Count -eq 1 -and @($outsideRecord.Items).Count -eq 1 -and $outsideRecord.Items[0].Source -eq $shared -and $outsideRecord.Items[0].Origin -eq 'Added') 'A folder added outside the profile is copied once by Robocopy, not by USMT for each profile.'
 $copyArgs=@($backupCopies[0].Arguments)
 Assert-True ($copyArgs[0] -eq $shared -and @(@('/B','/COPY:DAT','/DCOPY:DAT','/R:0','/W:0','/XJ','/FFT','/NFL','/NDL','/E') | Where-Object { $copyArgs -notcontains $_ }).Count -eq 0) 'Backup copies use backup mode, data and timestamps only, no retries, no links, FAT-safe times and no per-file lines.'
-Assert-True (($copyArgs -join '|').Contains('/XF|*.exe|*.msi|*.ost|*.tmp') -and ($copyArgs -join '|').Contains('/XD|'+$omitted)) 'Robocopy respects the file-type exclusions and the reviewed folder exclusion.'
+Assert-True (($copyArgs -join '|').Contains('/XF|*.exe|*.msi|*.msp|*.msu|*.msix|*.msixbundle|*.appx|*.appxbundle|*.ost|*.tmp') -and ($copyArgs -join '|').Contains('/XD|'+$omitted)) 'Robocopy respects the file-type exclusions and the reviewed folder exclusion.'
 $permissionFile=Join-Path $outsideFolder 'Permissions\1.txt'
 $permissionLines=[IO.File]::ReadAllLines($permissionFile,[Text.Encoding]::Unicode)
 Assert-True ((Get-FileHash -LiteralPath $permissionFile -Algorithm SHA256).Hash -ceq $outsideRecord.Items[0].PermissionSha256 -and $permissionLines[-1].StartsWith("`tO:S-1-5-21-11-22-33-1001") -and @($permissionLines | Where-Object { $_ -like 'Omitted*' }).Count -eq 0) 'Owners and permissions are saved in our own file by SID, the copied folder last, without excluded folders.'
@@ -339,6 +355,20 @@ try {
     Assert-Throws { Read-SfsuBackupManifest $localPlan.Path } 'capture-inclusion' 'Saved inclusion evidence cannot claim a different source SID.'
 } finally { [IO.File]::WriteAllText($metadataPath,$originalMetadata) }
 
+# Domain administrator choices: granted when checked, a warning when Windows
+# refuses, and never left behind unrequested when the restore stops.
+$domainPlan.DomainOptions=[pscustomobject]@{Administrator=$true}
+& $module { $script:Destinations=@(); $script:Accounts=@{}; $script:FailName=''; $script:DomainAdmins.Clear() }
+$granted=Invoke-SfsuRestore -PackageRoot $root -Backups @($domainPlan)
+Assert-True ($granted.Outcome -eq 'Completed' -and (& $module { param($sid) $script:DomainAdmins.Contains($sid) } $domainPlan.ProfileSid)) 'A checked domain account becomes an administrator of the computer.'
+& $module { $script:Destinations=@(); $script:DomainAdmins.Clear(); $script:DomainAdminFailure=$true }
+$refused=Invoke-SfsuRestore -PackageRoot $root -Backups @($domainPlan)
+Assert-True ($refused.Outcome -eq 'CompletedWithWarnings' -and $refused.Errors.Count -eq 0 -and [IO.File]::ReadAllText((Join-Path $refused.RunDirectory 'events.jsonl')).Contains('Could not apply the administrator choice')) 'A refused administrator change is a report warning, not a stopped restore.'
+$domainPlan.DomainOptions=[pscustomobject]@{Administrator=$false}
+& $module { param($sid) $script:Destinations=@(); $script:DomainAdminFailure=$false; $script:DomainAdmins.Add($sid); $script:FailName='loadstate.exe' } $domainPlan.ProfileSid
+$stopped=Invoke-SfsuRestore -PackageRoot $root -Backups @($domainPlan)
+Assert-True ($stopped.Outcome -eq 'Failed' -and (& $module { $script:DomainAdmins.Count }) -eq 0) 'A stopped restore does not leave an unrequested domain administrator behind.'
+
 # Fresh synthetic destination: fail LoadState after account creation and verify
 # disablement, retained source store, no final account-settings application.
 & $module { $script:Destinations=@(); $script:Accounts=@{}; $script:Mutations.Clear(); $script:FailName='loadstate.exe' }
@@ -355,7 +385,7 @@ $secondLocal=New-Profile LocalTwo 4001
 & $module { param($profile) $script:Sources+=@($profile); $script:AccountFailure=$false; $script:FailName='' } $secondLocal
 $secondCapture=Invoke-SfsuCapture -PackageRoot $root -Reviews @((New-Review $secondLocal))
 $secondPlan=@(& $module { param($root,$backups) Get-SfsuRestorePlans $root $backups } $root @([pscustomobject]@{Path=$secondCapture.Paths[0]}))[0]
-$secondPlan.LocalOptions=[pscustomobject]@{Password=$secure;Enabled=$false;Administrator=$false}
+$secondPlan.LocalOptions=[pscustomobject]@{Password=$secure;Administrator=$false}
 & $module { $script:Destinations=@(); $script:Accounts=@{}; $script:Mutations.Clear(); $script:Calls.Clear(); $script:FailName='loadstate.exe' }
 $failed=Invoke-SfsuRestore -PackageRoot $root -Backups @($localPlan,$secondPlan)
 Assert-True ($failed.Outcome -eq 'Failed' -and -not (& $module { $script:Accounts.ContainsKey('LocalTwo') })) 'Failure of the first restore leaves later local accounts uncreated.'
@@ -389,7 +419,7 @@ $warningEvents=Get-Content -LiteralPath (Join-Path $warningCapture.RunDirectory 
 Assert-True ($warningEvents[-1].Data.Outcome -eq 'Completed' -and @($warningEvents | Where-Object { $_.Severity -eq 'WARNING' -and $_.Data.DiagnosticOnly }).Count -gt 0) 'Diagnostic warnings stay in the completed capture report and journal.'
 & $module { $script:WarnCapture=$false; $script:WarnRestore=$true; $script:Destinations=@(); $script:Accounts=@{}; $script:Mutations.Clear() }
 $warningPlan=@(Invoke-SfsuRestorePlanning -PackageRoot $root -Backups @([pscustomobject]@{Path=$warningCapture.Paths[0]})).Plans
-$warningPlan[0].LocalOptions=[pscustomobject]@{Password=$secure;Enabled=$true;Administrator=$false}
+$warningPlan[0].LocalOptions=[pscustomobject]@{Password=$secure;Administrator=$false}
 $diagnosticRestore=Invoke-SfsuRestore -PackageRoot $root -Backups $warningPlan
 $diagnosticEvents=Get-Content -LiteralPath (Join-Path $diagnosticRestore.RunDirectory 'events.jsonl') | ForEach-Object { ConvertFrom-Json $_ }
 Assert-True ($diagnosticRestore.Outcome -eq 'Completed' -and $diagnosticEvents[-1].Data.Outcome -eq 'Completed' -and @($diagnosticEvents | Where-Object { $_.Severity -eq 'WARNING' -and $_.Data.DiagnosticOnly }).Count -gt 0) 'Exit-zero restore diagnostics also remain available without changing Completed.'
@@ -444,7 +474,7 @@ $printerCapture=Invoke-SfsuCapture -PackageRoot $root -Reviews @((New-Review $pr
 Assert-True ($printerCapture.Outcome -eq 'CompletedWithWarnings' -and (Read-SfsuBackupManifest $printerCapture.Paths[0]).Data.HasMigrationData -and (& $module { $script:PrinterCaptureAfterVerify })) 'Printer capture follows verification; its failure preserves a usable USMT backup with a warning.'
 & $module { $script:Destinations=@();$script:Accounts=@{};$script:Calls.Clear() }
 $printerPlan=@(Invoke-SfsuRestorePlanning -PackageRoot $root -Backups @([pscustomobject]@{Path=$printerCapture.Paths[0]})).Plans
-$printerPlan[0].LocalOptions=[pscustomobject]@{Password=$secure;Enabled=$true;Administrator=$false}
+$printerPlan[0].LocalOptions=[pscustomobject]@{Password=$secure;Administrator=$false}
 $printerRestore=Invoke-SfsuRestore -PackageRoot $root -Backups $printerPlan
 Assert-True ($printerRestore.Outcome -eq 'CompletedWithWarnings' -and (& $module { $script:PrinterRestoreAfterAccounts -and $script:Accounts['PrinterStage'].Enabled })) 'Printer restore follows apply/account finalization; printer failure does not disable a successfully restored employee.'
 & $module {

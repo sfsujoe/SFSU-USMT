@@ -603,8 +603,33 @@ function Invoke-SfsuCapture {
             } finally { $lease.Dispose() }
         }
         # Estimate every selected profile first so the batch denominator is
-        # stable before any capture percentage is shown.
-        Set-SfsuWorkflowWeights $Control @($backups | ForEach-Object { [double]$_.Manifest.Engine.EstimatedStoreBytes })
+        # stable before any capture percentage is shown. When the native
+        # estimate was skipped, the profile's own data is measured instead, so
+        # profiles and data outside them can be weighed in the same bytes.
+        Set-SfsuMigrationProgress $Control 'Measuring data to plan the progress display'
+        $sizes=@(for ($i=0;$i -lt $backups.Count;$i++) {
+            $size=[double]$backups[$i].Manifest.Engine.EstimatedStoreBytes
+            if ($size -le 0) {
+                try {
+                    $profilePath=[string]$Reviews[$i].Profile.ProfilePath; $policy=$backups[$i].Manifest.Engine.Policy
+                    $skip=@((Join-Path $profilePath 'AppData'))+@($policy.CloudRoots)+@($policy.AdditionalExclusions)
+                    $size=[double](Measure-SfsuDataBytes $profilePath $skip -Control $Control)
+                } catch { if ($_.Exception -is [OperationCanceledException]) { throw }; $size=0 }
+            }
+            $size
+        })
+        Set-SfsuWorkflowWeights $Control $sizes
+        $outsideBytes=0.0
+        try {
+            $outsidePlan=Get-SfsuOutsideCapturePlan $outsideReview $backups.ToArray() $PackageRoot @($allProfiles | ForEach-Object LocalPath)
+            foreach ($item in @($outsidePlan.Items)) {
+                if ($item.Kind -eq 'RootFiles') { $outsideBytes+=[double](Measure-SfsuDataBytes $item.Source -Names @($item.Names)) }
+                else { $outsideBytes+=[double](Measure-SfsuDataBytes $item.Source @($item.Excluded) -Control $Control) }
+            }
+        } catch { if ($_.Exception -is [OperationCanceledException]) { throw }; $outsideBytes=0.0 }
+        $printerCount=0
+        if ($Reviews[0].PSObject.Properties['PrinterReview'] -and $Reviews[0].PrinterReview -and $Reviews[0].PrinterReview.PSObject.Properties['Printers']) { $printerCount=@($Reviews[0].PrinterReview.Printers | Where-Object Selected).Count }
+        Set-SfsuWorkflowExtras $Control $outsideBytes $printerCount
         $index=0
         foreach ($review in $Reviews) {
             Test-SfsuMigrationCancellation $Control; Assert-SfsuCaptureProfile $review.Profile
@@ -670,7 +695,7 @@ function Invoke-SfsuCapture {
         $active='outside'; Start-SfsuLogStep $run outside
         Set-SfsuWorkflowStage $Control Transfer 0 'Copying data from outside user profiles'
         $outsideWarnings=$false
-        try { $outsideWarnings=Invoke-SfsuOutsideCapture -OutsideReview $outsideReview -Backups $backups.ToArray() -PackageRoot $PackageRoot -ProfilePaths @($allProfiles | ForEach-Object LocalPath) -Run $run -StepId outside -Control $Control }
+        try { $outsideWarnings=Invoke-SfsuOutsideCapture -OutsideReview $outsideReview -Backups $backups.ToArray() -PackageRoot $PackageRoot -ProfilePaths @($allProfiles | ForEach-Object LocalPath) -Run $run -StepId outside -Control $Control; Set-SfsuWorkflowPart $Control Outside 1 }
         catch {
             if ($_.Exception -is [OperationCanceledException]) { throw }
             $outsideWarnings=$true
@@ -682,6 +707,7 @@ function Invoke-SfsuCapture {
         $active='printers';Start-SfsuLogStep $run printers
         Set-SfsuWorkflowStage $Control Printers 0 'Capturing selected printers'
         $printerWarnings=Save-SfsuPrinterCapture $Reviews $backups $run $Control
+        Set-SfsuWorkflowPart $Control Printers 1
         $printerLines=@(Get-SfsuCapturedPrinterLines $Reviews)
         $printerText='No printers were captured.'
         if ($printerLines.Count) {
@@ -719,8 +745,25 @@ function Set-SfsuRestoreAccountState($Plan,[string]$Sid) {
     [Sfsu.Engine.Accounts]::SetGroup($Sid,'S-1-5-32-545',$true)
     [Sfsu.Engine.Accounts]::SetGroup($Sid,'S-1-5-32-544',$Plan.LocalOptions.Administrator)
     if ([Sfsu.Engine.Accounts]::IsAdministrator($Plan.AccountName) -ne $Plan.LocalOptions.Administrator) { throw 'The restored account Administrators membership did not match the technician choice; the account stays disabled.' }
-    [Sfsu.Engine.Accounts]::SetEnabled($Plan.AccountName,$Plan.LocalOptions.Enabled)
-    if ([Sfsu.Engine.Accounts]::Enabled($Plan.AccountName) -ne $Plan.LocalOptions.Enabled) { throw 'The restored account enabled state could not be verified.' }
+    # A successfully restored local account is always enabled (D120).
+    [Sfsu.Engine.Accounts]::SetEnabled($Plan.AccountName,$true)
+    if (-not [Sfsu.Engine.Accounts]::Enabled($Plan.AccountName)) { throw 'The restored account could not be verified as enabled.' }
+}
+
+# Domain accounts (D120): only direct membership of this computer's
+# Administrators group. USMT can carry that membership over from the old
+# computer, so an unchecked account is also removed when it is a direct member.
+function Set-SfsuRestoreDomainAdministrator([string]$Sid,[bool]$Administrator) {
+    $group='S-1-5-32-544'
+    if ([Sfsu.Engine.Accounts]::IsDirectMember($Sid,$group) -eq $Administrator) { return 'Unchanged' }
+    [Sfsu.Engine.Accounts]::SetGroup($Sid,$group,$Administrator)
+    if ([Sfsu.Engine.Accounts]::IsDirectMember($Sid,$group) -ne $Administrator) { throw 'The Administrators group did not match the technician choice after the change.' }
+    if ($Administrator) { 'Added' } else { 'Removed' }
+}
+
+function Get-SfsuPlanReportLabel($Plan) {
+    $id=''; if ($Plan.Manifest.Identity.PSObject.Properties['SfsuId']) { $id=$Plan.Manifest.Identity.SfsuId }
+    Get-SfsuProfileReportLabel ([pscustomobject]@{SfsuId=$id;DisplayName=$Plan.DisplayName})
 }
 
 function Write-SfsuRestoreEvidence($Run,$Plan,[string]$Stage,[string]$DestinationSid='') {
@@ -754,14 +797,18 @@ function Get-SfsuRestorePlans {
                 if ($folder.Name -ieq $candidate -or $folder.Name.StartsWith($candidate+'.',[StringComparison]::OrdinalIgnoreCase)) { throw 'A selected destination employee profile folder already exists. The entire restore is stopped.' }
             }
         }
-        $options=$null
+        $options=$null; $domainOptions=$null
+        if ($manifest.Identity.AccountType -eq 'Domain') {
+            if ($backup.PSObject.Properties['DomainOptions']) { $domainOptions=$backup.DomainOptions }
+            if ($RequireOptions -and ($null -eq $domainOptions -or $domainOptions.Administrator -isnot [bool])) { throw 'Each domain account needs an Administrators-membership choice.' }
+        }
         if ($manifest.Identity.AccountType -eq 'Local') {
             if ($name.Length -gt 20 -or $name -match '["/\\\[\]:;|=,+*?<>\x00-\x1f]' -or $name.TrimEnd(' ','.') -ne $name -or -not $name.Trim('.').Trim()) { throw 'The saved local account name is not valid for Windows account creation.' }
             if (Test-SfsuLocalAccountExists $name) { throw 'A selected target local account already exists. The entire restore is stopped before account or data changes.' }
             $key='Local:'+ $name
             if ($seen.ContainsKey($key)) { throw 'Two selected backups target the same local account name.' }; $seen[$key]=$true
             if ($backup.PSObject.Properties['LocalOptions']) { $options=$backup.LocalOptions }
-            if ($RequireOptions -and ($null -eq $options -or $options.Password -isnot [Security.SecureString] -or $options.Password.Length -eq 0 -or $options.Password.Length -gt 256 -or $options.Enabled -isnot [bool] -or $options.Administrator -isnot [bool])) { throw 'Each local account needs a password, explicit enabled state and Administrators-membership choice.' }
+            if ($RequireOptions -and ($null -eq $options -or $options.Password -isnot [Security.SecureString] -or $options.Password.Length -eq 0 -or $options.Password.Length -gt 256 -or $options.Administrator -isnot [bool])) { throw 'Each local account needs a password and an Administrators-membership choice.' }
             if ($RequireOptions) {
                 $passwordProblem=[Sfsu.Engine.LocalPasswords]::Validate($options.Password,$name,[string]$manifest.Identity.DisplayName)
                 if ($passwordProblem) { throw ('Local-account password check failed: '+$passwordProblem) }
@@ -775,7 +822,7 @@ function Get-SfsuRestorePlans {
         }
         Test-SfsuMigrationRules $policy
         [void](Assert-SfsuSafePath (Join-Path $path 'Store/USMT/USMT.MIG'))
-        $plan=[pscustomobject]@{Path=$path;Manifest=$manifest;ProfileSid=$sid;AccountType=$manifest.Identity.AccountType;AccountName=$name;DisplayName=$manifest.Identity.DisplayName;LocalOptions=$options;PolicyDirectory=$policy;PrinterSelection=$null;PrinterReview=$null}
+        $plan=[pscustomobject]@{Path=$path;Manifest=$manifest;ProfileSid=$sid;AccountType=$manifest.Identity.AccountType;AccountName=$name;DisplayName=$manifest.Identity.DisplayName;LocalOptions=$options;DomainOptions=$domainOptions;PolicyDirectory=$policy;PrinterSelection=$null;PrinterReview=$null}
         $printerError='';$savedPrinters=@()
         try { $savedPrinters=@(Get-SfsuSavedPrinters $plan) } catch { $printerError=$_.Exception.Message }
         if ($manifest.PSObject.Properties['Printers'] -and $manifest.Printers.Status -eq 'Failed') { $printerError='Printers were not successfully captured in this backup.' }
@@ -794,7 +841,7 @@ function Invoke-SfsuRestorePlanning {
     try {
         Start-SfsuLogStep $run preflight; $hostInfo=Assert-SfsuMigrationHost Restore
         $plans=@(Get-SfsuRestorePlans $PackageRoot $Backups)
-        Complete-SfsuLogStep $run preflight Passed 'All selected targets passed collision checks. Collect local-account settings before starting restore.'
+        Complete-SfsuLogStep $run preflight Passed 'All selected targets passed collision checks. Collect account settings before starting restore.'
         Complete-SfsuLogRun $run Completed 'Target review completed; no restore ran.' | Out-Null
         [pscustomobject]@{Plans=$plans;ReportPath=$run.ReportPath;RunDirectory=$run.RunDirectory}
     } catch { Write-SfsuLogEvent -Run $run -Severity ERROR -Message $_.Exception.Message; Complete-SfsuLogRun $run Failed 'Target review stopped before any account/data changes.' | Out-Null; throw }
@@ -803,8 +850,9 @@ function Invoke-SfsuRestorePlanning {
 function Invoke-SfsuRestore {
     param([string]$PackageRoot,[object[]]$Backups,$Control=$null)
     $script:SfsuPrinterResults=@()
-    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='outside';Title='Restore data from outside user profiles'},@{Id='accounts';Title='Apply and verify requested local-account settings'},@{Id='printers';Title='Restore selected printers'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
+    $run=New-SfsuLogRun -PackageRoot $PackageRoot -Operation Restore -Steps @(@{Id='preflight';Title='Preflight every selected target'},@{Id='verify';Title='Verify every selected store before account/data changes'},@{Id='apply';Title='Restore selected identities'},@{Id='outside';Title='Restore data from outside user profiles'},@{Id='accounts';Title='Apply and verify account settings'},@{Id='printers';Title='Restore selected printers'}) -Label 'Native USMT restore. Existing accounts/profiles are never reused.'
     $created=New-Object Collections.Generic.List[object]; $errors=New-Object Collections.Generic.List[string]; $active='preflight'; $outcome='Failed'; $plans=@()
+    $domainPending=New-Object Collections.Generic.List[object]
     $storeGuards=New-Object Collections.Generic.List[object]; $storeStreams=New-Object Collections.Generic.List[object]
     $hasWarnings=$false
     try {
@@ -822,6 +870,8 @@ function Invoke-SfsuRestore {
             $size
         })
         Initialize-SfsuWorkflowProgress $Control Restore @($plans | ForEach-Object { [string]$_.DisplayName }) $sizes
+        $outsideBytes=0.0; try { $outsideBytes=Get-SfsuOutsideRestoreBytes @(Get-SfsuOutsideRestoreSets $plans $PackageRoot) } catch { $outsideBytes=0.0 }
+        Set-SfsuWorkflowExtras $Control $outsideBytes @($plans | ForEach-Object { if ($null -ne $_.PrinterSelection) { @($_.PrinterSelection) } } | Where-Object { $_ } | Select-Object -Unique).Count
         foreach ($plan in $plans) {
             Write-SfsuLogEvent -Run $run -StepId preflight -Message 'Capture and restore USMT versions recorded.' -Details (ConvertTo-Json @{BackupPath=$plan.Path;CaptureToolVersion=$plan.Manifest.Engine.ToolVersion;RestoreToolVersion=$tools.Version;RestoreArchitecture=$tools.Architecture} -Compress)
         }
@@ -870,6 +920,7 @@ function Invoke-SfsuRestore {
                 $expected=$record.Sid
                 Write-SfsuRestoreEvidence $run $plan DisabledAccountCreated $expected
             }
+            if ($plan.AccountType -eq 'Domain') { $domainPending.Add($plan) }
             Write-SfsuRestoreEvidence $run $plan ApplyStarted $expected
             $lease=Enter-SfsuPathGuard $plan.Path; $hold=$null
             try {
@@ -890,16 +941,35 @@ function Invoke-SfsuRestore {
         $active='outside'; Start-SfsuLogStep $run outside
         Set-SfsuWorkflowStage $Control Transfer 0 'Restoring data from outside user profiles'
         $outsideWarnings=Invoke-SfsuOutsideRestore -Plans $plans -PackageRoot $PackageRoot -Run $run -StepId outside -Control $Control
+        Set-SfsuWorkflowPart $Control Outside 1
         if ($outsideWarnings) { $hasWarnings=$true; Complete-SfsuLogStep $run outside Warning 'Data outside user profiles was restored with problems. See the items listed in this step.' }
         else { Complete-SfsuLogStep $run outside Passed 'Data outside user profiles was handled as listed in this step.' }
         $active='accounts'; Start-SfsuLogStep $run accounts
         Set-SfsuWorkflowStage $Control Finalizing 0 'Applying final account settings and preparing reports'
+        # Domain accounts are existing accounts, so a membership problem is a
+        # warning for the technician instead of a stopped restore.
+        $accountWarnings=$false
+        foreach ($plan in @($domainPending.ToArray())) {
+            Test-SfsuMigrationCancellation $Control
+            $label=Get-SfsuPlanReportLabel $plan; $wanted='No'; if ($plan.DomainOptions.Administrator) { $wanted='Yes' }
+            try {
+                $change=Set-SfsuRestoreDomainAdministrator $plan.ProfileSid $plan.DomainOptions.Administrator
+                $text='Verified '+$label+': Administrator of this computer: '+$wanted+'.'
+                if ($change -eq 'Removed') { $text+=' The account was in the Administrators group after the data restore and was removed.' }
+                Write-SfsuCheckpoint -Run $run -StepId accounts -Status Passed -Message $text
+            } catch {
+                $accountWarnings=$true; $hasWarnings=$true
+                Write-SfsuCheckpoint -Run $run -StepId accounts -Status Warning -Message ('Could not apply the administrator choice for '+$label+' (requested: '+$wanted+').') -NextAction 'Check this account in the local Administrators group on this computer and correct it by hand.' -Details $_.Exception.Message
+            }
+            [void]$domainPending.Remove($plan)
+        }
         foreach ($record in $created) {
             Test-SfsuMigrationCancellation $Control
             Set-SfsuRestoreAccountState $record.Plan $record.Sid
-            Write-SfsuCheckpoint -Run $run -StepId accounts -Status Passed -Message ('Verified '+$record.Plan.AccountName+': Enabled='+$record.Plan.LocalOptions.Enabled+'; Administrators member='+$record.Plan.LocalOptions.Administrator+'.')
+            Write-SfsuCheckpoint -Run $run -StepId accounts -Status Passed -Message ('Verified '+$record.Plan.AccountName+': Enabled=True; Administrators member='+$record.Plan.LocalOptions.Administrator+'.')
         }
-        Complete-SfsuLogStep $run accounts Passed 'Requested local-account settings were checked; domain-account memberships were not changed by the application.'
+        if ($accountWarnings) { Complete-SfsuLogStep $run accounts Warning 'Account settings were applied with problems. See the items listed in this step.' }
+        else { Complete-SfsuLogStep $run accounts Passed 'Account settings were applied and verified as listed in this step.' }
         $active='printers';Start-SfsuLogStep $run printers
         $script:SfsuPrinterResults=@()
         Set-SfsuWorkflowStage $Control Printers 0 'Configuring selected printers'
@@ -909,6 +979,7 @@ function Invoke-SfsuRestore {
             foreach ($name in @($plans | ForEach-Object { $_.PrinterSelection } | Sort-Object -Unique)) { Write-SfsuPrinterResult $run $name Unavailable $printerCapabilityError }
         }
         elseif (Restore-SfsuPrinters $plans $run $Control) { $hasWarnings=$true }
+        Set-SfsuWorkflowPart $Control Printers 1
         $printerSummary=Get-SfsuRestoredPrinterSummary $plans
         $printerText='No printers were selected for this restore.'
         if ($printerSummary.Selected) {
@@ -931,6 +1002,14 @@ function Invoke-SfsuRestore {
                     Write-SfsuLogEvent -Run $run -StepId $active -Message 'Run-created local account disabled after interruption.' -Details (ConvertTo-Json @{AccountName=$record.Plan.AccountName;DestinationSid=$record.Sid;Stage='DisabledAfterInterruption'} -Compress)
                 }
             } catch { $errors.Add('Could not finish disablement/evidence recording for a run-created local account. Check its destination SID in this journal.') }
+        }
+        # Do not leave an unrequested administrator behind: USMT may have carried
+        # the membership over before the restore stopped. Nothing is granted here.
+        foreach ($plan in $domainPending) {
+            if ($plan.DomainOptions.Administrator) { continue }
+            try {
+                if ((Set-SfsuRestoreDomainAdministrator $plan.ProfileSid $false) -eq 'Removed') { Write-SfsuLogEvent -Run $run -StepId $active -Message ((Get-SfsuPlanReportLabel $plan)+' was removed from the Administrators group after the restore stopped.') }
+            } catch { $errors.Add('Could not confirm that '+(Get-SfsuPlanReportLabel $plan)+' is not in the Administrators group on this computer. Check it by hand.') }
         }
         Write-SfsuLogEvent -Run $run -StepId $active -Severity ERROR -Message ($errors -join ' ') -NextAction 'Partial accounts/data are preserved. Use this run journal to identify destination SIDs and completed stages; resolve collisions before retrying. No automatic deletion or rollback is performed.'
         Complete-SfsuLogRun $run $outcome 'Restore stopped. Existing source stores, partial destination data and account evidence were preserved; no rollback/deletion was attempted.' | Out-Null

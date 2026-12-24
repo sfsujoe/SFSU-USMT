@@ -45,36 +45,38 @@ function Confirm-SfsuMigrationCancellation([string]$Action) {
     try { $dialog.ShowDialog($owner) -eq 'OK' } finally { $dialog.Dispose() }
 }
 
-function New-SfsuLocalRestoreDialog($Plan) {
+function New-SfsuLocalRestoreDialog($Plan,[int]$AccountNumber=1,[int]$AccountTotal=1) {
     $dialog=New-Object Windows.Forms.Form
     $dialog.Text='Recreate local account'; $dialog.ClientSize=New-Object Drawing.Size(600,560)
     $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font
-    $heading=New-Object Windows.Forms.Label; $heading.Text='Account: '+$Plan.AccountName+'  |  '+$Plan.DisplayName; $dialog.Controls.Add($heading)
-    $explanation=New-Object Windows.Forms.Label; $explanation.Text='Choose a new password and the final account settings. The account is created disabled and stays disabled if restore fails.'; $dialog.Controls.Add($explanation)
+    $heading=New-Object Windows.Forms.Label; $heading.Text='Account: '+$Plan.AccountName+'  |  '+$Plan.DisplayName
+    # Each account gets its own dialog in the same place on screen, so say which
+    # one this is; otherwise the next one looks like cleared password fields.
+    if ($AccountTotal -gt 1) { $dialog.Text+=" ($AccountNumber of $AccountTotal)"; $heading.Text="Account $AccountNumber of ${AccountTotal}: "+$Plan.AccountName+'  |  '+$Plan.DisplayName }
+    $dialog.Controls.Add($heading)
+    $explanation=New-Object Windows.Forms.Label; $explanation.Text='Choose a new password and whether the account is an administrator. The account is enabled when the restore succeeds and stays disabled if it fails.'; $dialog.Controls.Add($explanation)
     $requirements=New-Object Windows.Forms.Label; $requirements.Text=[Sfsu.Engine.LocalPasswords]::Requirements+' Password history cannot be checked here; Windows may enforce additional rules.'; $dialog.Controls.Add($requirements)
     $passwordLabel=New-Object Windows.Forms.Label; $passwordLabel.Text='&Password'; $dialog.Controls.Add($passwordLabel)
     $password=New-Object Windows.Forms.TextBox; $password.UseSystemPasswordChar=$true; $password.MaxLength=256; $password.AccessibleName='New local account password'; $dialog.Controls.Add($password)
     $confirmLabel=New-Object Windows.Forms.Label; $confirmLabel.Text='&Confirm password'; $dialog.Controls.Add($confirmLabel)
     $confirm=New-Object Windows.Forms.TextBox; $confirm.UseSystemPasswordChar=$true; $confirm.MaxLength=256; $confirm.AccessibleName='Confirm new local account password'; $dialog.Controls.Add($confirm)
-    $enabledLabel=New-Object Windows.Forms.Label; $enabledLabel.Text='&Enable this account after restore?'; $dialog.Controls.Add($enabledLabel)
-    $enabled=New-Object Windows.Forms.ComboBox; $enabled.DropDownStyle='DropDownList'; [void]$enabled.Items.AddRange(@('No - leave disabled','Yes - enable')); $enabled.SelectedIndex=-1; $enabled.AccessibleName='Enable the recreated account after successful restore'; $dialog.Controls.Add($enabled)
     $adminLabel=New-Object Windows.Forms.Label; $adminLabel.Text='Add to local &Administrators?'; $dialog.Controls.Add($adminLabel)
     $admin=New-Object Windows.Forms.ComboBox; $admin.DropDownStyle='DropDownList'; [void]$admin.Items.AddRange(@('No - standard user','Yes - administrator')); $admin.SelectedIndex=0; $admin.AccessibleName='Add the recreated account to local Administrators'; $dialog.Controls.Add($admin)
-    Initialize-SfsuAccountChoice $enabled; Initialize-SfsuAccountChoice $admin
+    Initialize-SfsuAccountChoice $admin
     $errorLabel=New-Object Windows.Forms.Label; Initialize-SfsuAccessibleStatus $errorLabel 'Alert'; $dialog.Controls.Add($errorLabel)
     $ok=New-SfsuButton $dialog 'Use these settings' 0 180; $ok.Name='PrimaryAction'
     $cancel=New-SfsuButton $dialog 'Cancel restore' 0 150; $cancel.DialogResult='Cancel'
     $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
-    $dialog.Tag=[pscustomobject]@{Password=$password;Confirm=$confirm;Enabled=$enabled;Administrator=$admin;Error=$errorLabel;Options=$null;AccountName=$Plan.AccountName;DisplayName=$Plan.DisplayName}
+    $dialog.Tag=[pscustomobject]@{Password=$password;Confirm=$confirm;Administrator=$admin;Error=$errorLabel;Options=$null;AccountName=$Plan.AccountName;DisplayName=$Plan.DisplayName}
     $ok.Add_Click({
         param($sender,$event)
         $window=$sender.FindForm(); $state=$window.Tag
-        if (-not $state.Password.Text -or $state.Password.Text -cne $state.Confirm.Text) { $state.Error.Text='Enter a nonempty password and an identical confirmation.'; Update-SfsuDialogLayout $window; return }
-        if ($state.Enabled.SelectedIndex -lt 0 -or $state.Administrator.SelectedIndex -lt 0) { $state.Error.Text='Choose whether the account will be enabled and whether it will be an administrator.'; Update-SfsuDialogLayout $window; return }
+        if (-not $state.Password.Text) { $state.Error.Text='Enter a nonempty password for '+$state.AccountName+'.'; Update-SfsuDialogLayout $window; [void]$state.Password.Focus(); return }
+        if ($state.Password.Text -cne $state.Confirm.Text) { $state.Error.Text='The two passwords are not identical. Retype the password in both boxes.'; Update-SfsuDialogLayout $window; [void]$state.Password.Focus(); $state.Password.SelectAll(); return }
         $secure=[Net.NetworkCredential]::new('', $state.Password.Text).SecurePassword; $secure.MakeReadOnly()
         try { $problem=[Sfsu.Engine.LocalPasswords]::Validate($secure,$state.AccountName,$state.DisplayName) } catch { $secure.Dispose(); throw }
         if ($problem) { $secure.Dispose(); $state.Error.Text=$problem; Update-SfsuDialogLayout $window; return }
-        $state.Options=[pscustomobject]@{Password=$secure;Enabled=($state.Enabled.SelectedIndex -eq 1);Administrator=($state.Administrator.SelectedIndex -eq 1)}
+        $state.Options=[pscustomobject]@{Password=$secure;Administrator=($state.Administrator.SelectedIndex -eq 1)}
         $state.Password.Clear(); $state.Confirm.Clear(); $window.DialogResult='OK'; $window.Close()
     })
     $dialog.Add_FormClosed({param($sender,$event) $sender.Tag.Password.Clear(); $sender.Tag.Confirm.Clear(); if ($sender.DialogResult -ne 'OK' -and $null -ne $sender.Tag.Options) { $sender.Tag.Options.Password.Dispose(); $sender.Tag.Options=$null }})
@@ -82,11 +84,44 @@ function New-SfsuLocalRestoreDialog($Plan) {
     Initialize-SfsuDialogLayout $dialog @(
         @{Control=$heading;Kind='Label';Lines=2},@{Control=$explanation;Kind='Label';Lines=2},@{Control=$requirements;Kind='Label';Lines=9},
         @{Control=$passwordLabel;Kind='Label';Lines=1},@{Control=$password;Kind='Input'},@{Control=$confirmLabel;Kind='Label';Lines=1},@{Control=$confirm;Kind='Input'},
-        @{Control=$enabledLabel;Kind='Label';Lines=1},@{Control=$enabled;Kind='Input'},@{Control=$adminLabel;Kind='Label';Lines=1},@{Control=$admin;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}
+        @{Control=$adminLabel;Kind='Label';Lines=1},@{Control=$admin;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}
     ) @($cancel,$ok)
     $dialog.Add_Shown({param($sender,$event) [void]$sender.Tag.Password.Focus()})
     Register-SfsuThemedDialog $dialog
     $dialog
+}
+
+function Get-SfsuRestorePlanLabel($Plan) {
+    # "<SFSU ID> (<Display Name>)", as in the report, when the ID is known.
+    $id=''; if ($Plan.PSObject.Properties['Manifest'] -and $Plan.Manifest.Identity.PSObject.Properties['SfsuId']) { $id=([string]$Plan.Manifest.Identity.SfsuId).Trim() }
+    if ($id) { return $id+' ('+$Plan.DisplayName+')' }
+    [string]$Plan.DisplayName
+}
+
+function Get-SfsuRestoreSummaryLines([object[]]$Plans) {
+    foreach ($plan in $Plans) {
+        $options=$plan.DomainOptions; if ($plan.AccountType -eq 'Local') { $options=$plan.LocalOptions }
+        $administrator='No'; if ($options.Administrator) { $administrator='Yes' }
+        (Get-SfsuRestorePlanLabel $plan)+' - '+$plan.AccountType+' account; Administrator: '+$administrator
+    }
+}
+
+function New-SfsuDomainRestoreDialog([object[]]$Plans) {
+    $dialog=New-Object Windows.Forms.Form; $dialog.Text='Domain account administrators'; $dialog.ClientSize=New-Object Drawing.Size(640,420)
+    $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font
+    $description=New-Object Windows.Forms.Label
+    $description.Text='Check each domain account that should be an administrator of this computer. An unchecked account is taken out of the local Administrators group, even if it was an administrator of the old computer. Administrator rights that come from a domain group or Group Policy are not changed.'
+    $dialog.Controls.Add($description)
+    $listLabel=New-Object Windows.Forms.Label; $listLabel.Text='&Make this account an administrator of this computer:'; $dialog.Controls.Add($listLabel)
+    $list=New-Object Windows.Forms.CheckedListBox; $list.CheckOnClick=$true; $list.HorizontalScrollbar=$true; $list.IntegralHeight=$false; $list.AccessibleName='Domain accounts to make administrators of this computer'; $dialog.Controls.Add($list)
+    foreach ($plan in $Plans) { [void]$list.Items.Add((Get-SfsuRestorePlanLabel $plan),$false) }
+    $ok=New-SfsuButton $dialog 'Use these settings' 0 180; $ok.Name='PrimaryAction'; $ok.DialogResult='OK'
+    $cancel=New-SfsuButton $dialog 'Cancel restore' 0 150; $cancel.DialogResult='Cancel'
+    $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
+    $dialog.Tag=[pscustomobject]@{List=$list}
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$listLabel;Kind='Label';Lines=1},@{Control=$list;Kind='TextArea';Lines=6}) @($cancel,$ok)
+    $dialog.Add_Shown({param($sender,$event) [void]$sender.Tag.List.Focus()})
+    Register-SfsuThemedDialog $dialog; $dialog
 }
 
 function Select-SfsuCaptureFolder($Owner,[string]$Description,[string]$InitialPath) {
@@ -105,11 +140,19 @@ function Update-SfsuCaptureFolderLists($Dialog) {
     $state.Error.Text=''
 }
 
+function New-SfsuBackButton($Dialog) {
+    # Every backup dialog closes with Retry for Back, so the caller can tell it
+    # from Cancel. The dialog keeps the choices made so far.
+    $back=New-SfsuButton $Dialog 'Back' 0 120; $back.Name='BackAction'; $back.DialogResult='Retry'
+    $back.AccessibleDescription='Return to the previous step. Your choices are kept.'
+    $back
+}
+
 function New-SfsuCaptureLocationDialog($Review) {
     $dialog=New-Object Windows.Forms.Form; $dialog.Text='Review included and excluded folders'; $dialog.ClientSize=New-Object Drawing.Size(760,700)
     $dialog.StartPosition='CenterParent'; $dialog.Font=$script:SfsuUi.Form.Font
     $heading=New-Object Windows.Forms.Label; $heading.Text=$Review.Profile.DisplayName+'  |  '+$Review.Profile.ProfilePath; $dialog.Controls.Add($heading)
-    $description=New-Object Windows.Forms.Label; $description.Text='Add folders to include or exclude from this backup, including their subfolders. Exclusions take priority. EXE, MSI, OST and TMP files remain excluded.'; $dialog.Controls.Add($description)
+    $description=New-Object Windows.Forms.Label; $description.Text='Add folders to include or exclude from this backup, including their subfolders. Exclusions take priority. Programs and installers (EXE, MSI, MSP, MSU, MSIX, APPX and their bundles), Outlook OST and TMP files remain excluded.'; $dialog.Controls.Add($description)
     $excludedLabel=New-Object Windows.Forms.Label; $excludedLabel.Text='Excluded folders (* matches subfolders):'; $dialog.Controls.Add($excludedLabel)
     $excluded=New-Object Windows.Forms.ListBox; $excluded.HorizontalScrollbar=$true; $excluded.IntegralHeight=$false; $excluded.AccessibleName='Excluded folders'; $dialog.Controls.Add($excluded)
     $addExcluded=New-SfsuButton $dialog 'Add excluded folder...' 0 200
@@ -121,6 +164,7 @@ function New-SfsuCaptureLocationDialog($Review) {
     $errorLabel=New-Object Windows.Forms.Label; Initialize-SfsuAccessibleStatus $errorLabel 'Alert'; $dialog.Controls.Add($errorLabel)
     $ok=New-SfsuButton $dialog 'Use these folders' 0 180; $ok.Name='PrimaryAction'
     $cancel=New-SfsuButton $dialog 'Cancel backup' 0 150; $cancel.DialogResult='Cancel'; $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
+    $back=New-SfsuBackButton $dialog
     $draft=$Review.PSObject.Copy()
     foreach ($name in @('AdditionalInclusions','AdditionalExclusions')) {
         $paths=@(); if ($Review.PSObject.Properties[$name]) { $paths=@($Review.$name) }
@@ -163,12 +207,19 @@ function New-SfsuCaptureLocationDialog($Review) {
         try { Set-SfsuCaptureLocations -Review $state.Review -IncludedFolders @($state.Draft.AdditionalInclusions) -ExcludedFolders @($state.Draft.AdditionalExclusions) | Out-Null; $window.DialogResult='OK'; $window.Close() }
         catch { $state.Error.Text=$_.Exception.Message; Update-SfsuDialogLayout $window }
     })
+    $back.Add_Click({
+        param($sender,$event)
+        $state=$sender.FindForm().Tag
+        # Keep the draft without accepting it; the dialog is shown again before capture.
+        foreach ($name in @('AdditionalInclusions','AdditionalExclusions')) { $state.Review | Add-Member NoteProperty $name @($state.Draft.$name) -Force }
+        $state.Review.Reviewed=$false
+    })
     Update-SfsuCaptureFolderLists $dialog
     Initialize-SfsuDialogLayout $dialog @(
-        @{Control=$heading;Kind='Label';Lines=2},@{Control=$description;Kind='Label';Lines=2},@{Control=$excludedLabel;Kind='Label';Lines=1},@{Control=$excluded;Kind='TextArea';Lines=6},
+        @{Control=$heading;Kind='Label';Lines=2},@{Control=$description;Kind='Label';Lines=3},@{Control=$excludedLabel;Kind='Label';Lines=1},@{Control=$excluded;Kind='TextArea';Lines=6},
         @{Control=$addExcluded;Kind='Input'},@{Control=$removeExcluded;Kind='Input'},@{Control=$includedLabel;Kind='Label';Lines=1},@{Control=$included;Kind='TextArea';Lines=3},
         @{Control=$addIncluded;Kind='Input'},@{Control=$removeIncluded;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}
-    ) @($cancel,$ok)
+    ) @($cancel,$back,$ok)
     Register-SfsuThemedDialog $dialog
     $dialog
 }
@@ -237,16 +288,20 @@ function New-SfsuPrinterDialog($Review,[string]$Operation) {
     $cancel=New-SfsuButton $dialog ('Cancel '+$Operation.ToLowerInvariant()) 0 160;$cancel.DialogResult='Cancel'
     $dialog.AcceptButton=$ok;$dialog.CancelButton=$cancel
     $dialog.Tag=[pscustomobject]@{List=$list;Choices=$choices;Selection=@();Review=$Review;SaveDrivers=$drivers}
-    $ok.Add_Click({
-        param($sender,$event)
-        $window=$sender.FindForm();$state=$window.Tag;$selected=@()
-        for ($i=0;$i -lt $state.Choices.Count;$i++) { if ($state.List.GetItemChecked($i)) { $selected+=$state.Choices[$i].Name } }
-        $state.Selection=$selected;$window.DialogResult='OK';$window.Close()
-    })
+    $ok.DialogResult='OK';$buttons=@($cancel,$ok)
+    if ($Operation -eq 'Backup') { $back=New-SfsuBackButton $dialog;$buttons=@($cancel,$back,$ok) }
+    foreach ($button in @($buttons | Where-Object { $_ -ne $cancel })) {
+        $button.Add_Click({
+            param($sender,$event)
+            $state=$sender.FindForm().Tag;$selected=@()
+            for ($i=0;$i -lt $state.Choices.Count;$i++) { if ($state.List.GetItemChecked($i)) { $selected+=$state.Choices[$i].Name } }
+            $state.Selection=$selected
+        })
+    }
     $layout=@(@{Control=$description;Kind='Label';Lines=3},@{Control=$list;Kind='TextArea';Lines=11},@{Control=$excluded;Kind='Label';Lines=3;HideWhenEmpty=$true})
     if ($Operation -eq 'Backup') { $layout+=@(@{Control=$drivers;Kind='Input'}) }
     $layout+=@(@{Control=$errorLabel;Kind='Label';Lines=3;HideWhenEmpty=$true})
-    Initialize-SfsuDialogLayout $dialog $layout @($cancel,$ok)
+    Initialize-SfsuDialogLayout $dialog $layout $buttons
     Register-SfsuThemedDialog $dialog;$dialog
 }
 
@@ -257,10 +312,13 @@ function New-SfsuPrinterAddressDialog($Printer) {
     $description.Text='Windows did not reveal a network address for '+$Printer.Name+' ('+$Printer.DriverName+'). Type its IP address or hostname, shown on the printer''s control panel or configuration page. Skip saves the printer without an address; it will need manual setup.'
     $dialog.Controls.Add($description)
     $label=New-Object Windows.Forms.Label;$label.Text='&IP address or hostname';$dialog.Controls.Add($label)
-    $addressBox=New-Object Windows.Forms.TextBox;$addressBox.MaxLength=255;$addressBox.AccessibleName='Printer IP address or hostname';$dialog.Controls.Add($addressBox)
+    $addressBox=New-Object Windows.Forms.TextBox;$addressBox.MaxLength=255
+    if ($Printer.PSObject.Properties['ManualAddress']) { $addressBox.Text=[string]$Printer.ManualAddress }
+    $addressBox.AccessibleName='Printer IP address or hostname';$dialog.Controls.Add($addressBox)
     $errorLabel=New-Object Windows.Forms.Label;$errorLabel.Text='';Initialize-SfsuAccessibleStatus $errorLabel 'Alert';$dialog.Controls.Add($errorLabel)
     $ok=New-SfsuButton $dialog 'Use this address' 0 170;$ok.Name='PrimaryAction'
     $skip=New-SfsuButton $dialog 'Skip' 0 120;$skip.DialogResult='Ignore'
+    $back=New-SfsuBackButton $dialog
     $dialog.AcceptButton=$ok;$dialog.CancelButton=$skip
     $dialog.Tag=[pscustomobject]@{Input=$addressBox;Error=$errorLabel;Address=''}
     $ok.Add_Click({
@@ -269,7 +327,9 @@ function New-SfsuPrinterAddressDialog($Printer) {
         if (-not (Test-SfsuPrinterAddress $value)) { $state.Error.Text='Enter an IP address or a hostname such as printer.example.edu, without http:// or a path.';Update-SfsuDialogLayout $window;return }
         $state.Address=$value;$window.DialogResult='OK';$window.Close()
     })
-    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$label;Kind='Label';Lines=1},@{Control=$addressBox;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}) @($skip,$ok)
+    # Back keeps a usable address and drops one that is only half typed.
+    $back.Add_Click({param($sender,$event) $state=$sender.FindForm().Tag;$value=$state.Input.Text.Trim();if (Test-SfsuPrinterAddress $value) { $state.Address=$value }})
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$label;Kind='Label';Lines=1},@{Control=$addressBox;Kind='Input'},@{Control=$errorLabel;Kind='Label';Lines=2;HideWhenEmpty=$true}) @($skip,$back,$ok)
     $dialog.Add_Shown({param($sender,$event) [void]$sender.Tag.Input.Focus()})
     Register-SfsuThemedDialog $dialog;$dialog
 }
@@ -296,6 +356,7 @@ function New-SfsuOutsideDriveDialog($OutsideReview) {
     $skippedLabel=New-Object Windows.Forms.Label; $skippedLabel.Text=$notes -join "`r`n"; $dialog.Controls.Add($skippedLabel)
     $ok=New-SfsuButton $dialog 'Use this selection' 0 180; $ok.Name='PrimaryAction'
     $cancel=New-SfsuButton $dialog 'Cancel backup' 0 150; $cancel.DialogResult='Cancel'
+    $back=New-SfsuBackButton $dialog
     $dialog.AcceptButton=$ok; $dialog.CancelButton=$cancel
     $dialog.Tag=[pscustomobject]@{List=$list;Choices=$choices;Review=$OutsideReview}
     $ok.Add_Click({
@@ -304,40 +365,143 @@ function New-SfsuOutsideDriveDialog($OutsideReview) {
         for ($i=0; $i -lt $state.Choices.Count; $i++) { $state.Choices[$i].Selected=$state.List.GetItemChecked($i) }
         $state.Review.Reviewed=$true; $window.DialogResult='OK'; $window.Close()
     })
-    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$list;Kind='TextArea';Lines=6},@{Control=$skippedLabel;Kind='Label';Lines=6;HideWhenEmpty=$true}) @($cancel,$ok)
+    $back.Add_Click({
+        param($sender,$event)
+        $state=$sender.FindForm().Tag
+        for ($i=0; $i -lt $state.Choices.Count; $i++) { $state.Choices[$i].Selected=$state.List.GetItemChecked($i) }
+        $state.Review.Reviewed=$false
+    })
+    Initialize-SfsuDialogLayout $dialog @(@{Control=$description;Kind='Label';Lines=4},@{Control=$list;Kind='TextArea';Lines=6},@{Control=$skippedLabel;Kind='Label';Lines=6;HideWhenEmpty=$true}) @($cancel,$back,$ok)
     Register-SfsuThemedDialog $dialog; $dialog
 }
 
-function Show-SfsuCaptureLocations([object[]]$Reviews) {
-    foreach ($review in $Reviews) {
-        $dialog=New-SfsuCaptureLocationDialog $review
-        try { if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return } }
-        finally { $dialog.Dispose() }
+function Save-SfsuBackupChoices([object[]]$Reviews) {
+    # Back on the first dialog returns to the profile list. The next backup makes
+    # new reviews, so remember what the technician chose (for this session only).
+    $saved=$script:SfsuUi.BackupChoices
+    if ($null -eq $saved) { $saved=@{Folders=@{};Drives=@{};Printers=@{};SaveDrivers=$null} }
+    foreach ($item in $Reviews) {
+        $saved.Folders[[string]$item.Profile.ProfileSid]=@{AdditionalInclusions=@($item.AdditionalInclusions);AdditionalExclusions=@($item.AdditionalExclusions)}
     }
+    if ($Reviews[0].PSObject.Properties['OutsideProfiles']) {
+        foreach ($drive in @($Reviews[0].OutsideProfiles.Drives | Where-Object { @($_.Copy).Count -gt 0 })) { $saved.Drives[[string]$drive.Letter]=[bool]$drive.Selected }
+    }
+    if ($Reviews[0].PSObject.Properties['PrinterReview']) {
+        $printerReview=$Reviews[0].PrinterReview
+        foreach ($printer in @($printerReview.Printers | Where-Object { $_.Kind -in @('Hardware','Review') })) {
+            $address=''; if ($printer.PSObject.Properties['ManualAddress']) { $address=[string]$printer.ManualAddress }
+            $saved.Printers[[string]$printer.Name]=@{Selected=[bool]$printer.Selected;ManualAddress=$address}
+        }
+        if (-not $printerReview.Error -and $printerReview.PSObject.Properties['SaveDrivers']) { $saved.SaveDrivers=[bool]$printerReview.SaveDrivers }
+    }
+    $script:SfsuUi.BackupChoices=$saved
+}
+
+function Restore-SfsuBackupChoices([object[]]$Reviews) {
+    # Returns the remembered folders that can no longer be used.
+    $saved=$script:SfsuUi.BackupChoices
+    if ($null -eq $saved) { return }
+    $dropped=New-Object 'Collections.Generic.List[string]'
+    foreach ($item in $Reviews) {
+        $folders=$saved.Folders[[string]$item.Profile.ProfileSid]
+        if ($null -eq $folders) { continue }
+        foreach ($name in @('AdditionalInclusions','AdditionalExclusions')) {
+            $isInclude=$name -eq 'AdditionalInclusions'
+            $item.$name=@(foreach ($path in $folders[$name]) {
+                try {
+                    $resolved=Resolve-SfsuAdditionalFolder $path $item.Profile -Include:$isInclude -MustExist
+                    if ($isInclude) { Assert-SfsuFolderHoldsNoProfiles $resolved (@($item.Profile.ProfilePath)+@($item.OtherProfiles)) }
+                    $resolved
+                } catch { $dropped.Add($path) }
+            })
+        }
+    }
+    if ($Reviews[0].PSObject.Properties['OutsideProfiles']) {
+        foreach ($drive in @($Reviews[0].OutsideProfiles.Drives | Where-Object { @($_.Copy).Count -gt 0 })) {
+            if ($saved.Drives.ContainsKey([string]$drive.Letter)) { $drive.Selected=$saved.Drives[[string]$drive.Letter] }
+        }
+    }
+    if ($Reviews[0].PSObject.Properties['PrinterReview']) {
+        $printerReview=$Reviews[0].PrinterReview
+        foreach ($printer in @($printerReview.Printers | Where-Object { $_.Kind -in @('Hardware','Review') })) {
+            $choice=$saved.Printers[[string]$printer.Name]
+            if ($null -eq $choice) { continue }
+            $printer.Selected=$choice.Selected
+            # Capture refuses a typed address once Windows detects the real one.
+            if ($printer.PSObject.Properties['ManualAddress'] -and (Test-SfsuPrinterNeedsAddress $printer)) { $printer.ManualAddress=$choice.ManualAddress }
+        }
+        if ($null -ne $saved.SaveDrivers -and $printerReview.PSObject.Properties['SaveDrivers']) { $printerReview.SaveDrivers=$saved.SaveDrivers }
+    }
+    $dropped.ToArray()
+}
+
+function Show-SfsuBackupStep($Step,[string]$DroppedText='') {
+    # Shows one dialog, stores its choices, and answers Next, Back or Cancel.
+    $dialog=switch ($Step.Kind) {
+        'Folders' { New-SfsuCaptureLocationDialog $Step.Item }
+        'Drives' { New-SfsuOutsideDriveDialog $Step.Item }
+        'Printers' { New-SfsuPrinterDialog $Step.Item Backup }
+        'Address' { New-SfsuPrinterAddressDialog $Step.Item }
+    }
+    try {
+        if ($DroppedText -and $Step.Kind -eq 'Folders') { $dialog.Tag.Error.Text=$DroppedText; Update-SfsuDialogLayout $dialog }
+        $answer=[string]$dialog.ShowDialog($script:SfsuUi.Form)
+        if ($Step.Kind -eq 'Address') {
+            # Skip, or closing this window, saves the printer without an address.
+            if ($Step.Item.PSObject.Properties['ManualAddress']) { $Step.Item.ManualAddress=$dialog.Tag.Address }
+            if ($answer -ne 'Retry') { return 'Next' }
+        }
+        if ($Step.Kind -eq 'Printers' -and $answer -in @('OK','Retry')) {
+            foreach ($printer in $Step.Item.Printers) { $printer.Selected=($printer.Kind -in @('Hardware','Review') -and $printer.Name -in $dialog.Tag.Selection) }
+            if ($Step.Item.PSObject.Properties['SaveDrivers']) { $Step.Item.SaveDrivers=[bool]$dialog.Tag.SaveDrivers.Checked }
+        }
+    } finally { $dialog.Dispose() }
+    switch ($answer) { 'OK' { 'Next' } 'Retry' { 'Back' } default { 'Cancel' } }
+}
+
+function Show-SfsuCaptureLocations([object[]]$Reviews) {
+    $dropped=@(Restore-SfsuBackupChoices $Reviews)
+    $droppedText=''; if ($dropped.Count) { $droppedText='No longer available, so removed from your earlier choices: '+($dropped -join ', ') }
+    $steps=New-Object 'Collections.Generic.List[object]'
+    foreach ($item in $Reviews) { $steps.Add([pscustomobject]@{Kind='Folders';Item=$item}) }
     if ($Reviews.Count -and $Reviews[0].PSObject.Properties['OutsideProfiles']) {
         $outside=$Reviews[0].OutsideProfiles
-        if (@($outside.Drives | Where-Object { @($_.Copy).Count -gt 0 }).Count) {
-            $dialog=New-SfsuOutsideDriveDialog $outside
-            try { if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return } }
-            finally { $dialog.Dispose() }
-        } else { $outside.Reviewed=$true }
+        if (@($outside.Drives | Where-Object { @($_.Copy).Count -gt 0 }).Count) { $steps.Add([pscustomobject]@{Kind='Drives';Item=$outside}) }
+        else { $outside.Reviewed=$true }
     }
+    $printerReview=$null
     if ($Reviews.Count -and $Reviews[0].PSObject.Properties['PrinterReview']) {
         $printerReview=$Reviews[0].PrinterReview
-        $dialog=New-SfsuPrinterDialog $printerReview Backup
-        try {
-            if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Backup cancelled before capture.';return }
-            foreach ($printer in $printerReview.Printers) { $printer.Selected=($printer.Kind -in @('Hardware','Review') -and $printer.Name -in $dialog.Tag.Selection) }
-            if ($printerReview.PSObject.Properties['SaveDrivers']) { $printerReview.SaveDrivers=[bool]$dialog.Tag.SaveDrivers.Checked }
-            foreach ($printer in @($printerReview.Printers | Where-Object { $_.Selected -and (Test-SfsuPrinterNeedsAddress $_) })) {
-                $addressDialog=New-SfsuPrinterAddressDialog $printer
-                try { if ($addressDialog.ShowDialog($script:SfsuUi.Form) -eq 'OK' -and $printer.PSObject.Properties['ManualAddress']) { $printer.ManualAddress=$addressDialog.Tag.Address } }
-                finally { $addressDialog.Dispose() }
-            }
-            $printerReview.Reviewed=$true
-            foreach ($review in $Reviews) { $review.PrinterReview=$printerReview }
-        } finally { $dialog.Dispose() }
+        $steps.Add([pscustomobject]@{Kind='Printers';Item=$printerReview})
     }
+    $position=0
+    while ($position -lt $steps.Count) {
+        $step=$steps[$position]
+        $answer=Show-SfsuBackupStep $step $droppedText
+        $droppedText=''
+        if ($answer -eq 'Cancel') {
+            $script:SfsuUi.BackupChoices=$null
+            $script:SfsuUi.Status.Text='Backup cancelled before capture. No employee data was copied.'; return
+        }
+        if ($answer -eq 'Back') {
+            if ($position -eq 0) {
+                Save-SfsuBackupChoices $Reviews
+                $script:SfsuUi.Status.Text='Back at the profile list. No employee data was copied. Your backup choices are kept for the next time you choose Back up selected profiles.'; return
+            }
+            $position--; continue
+        }
+        if ($step.Kind -eq 'Printers') {
+            # The address questions depend on which printers are checked now.
+            while ($steps.Count -gt $position+1) { $steps.RemoveAt($steps.Count-1) }
+            foreach ($printer in @($printerReview.Printers | Where-Object { $_.Selected -and (Test-SfsuPrinterNeedsAddress $_) })) { $steps.Add([pscustomobject]@{Kind='Address';Item=$printer}) }
+        }
+        $position++
+    }
+    if ($null -ne $printerReview) {
+        $printerReview.Reviewed=$true
+        foreach ($item in $Reviews) { $item.PrinterReview=$printerReview }
+    }
+    $script:SfsuUi.BackupChoices=$null
     Start-SfsuUiTask 'Capture profiles' $Reviews
 }
 
@@ -362,19 +526,24 @@ function Show-SfsuRestoreSettings([object[]]$Plans) {
                 }
             } finally { $dialog.Dispose() }
         }
-        foreach ($plan in $Plans) {
-            if ($plan.AccountType -ne 'Local') { continue }
-            $dialog=New-SfsuLocalRestoreDialog $plan
+        $localPlans=@($Plans | Where-Object { $_.AccountType -eq 'Local' }); $accountNumber=0
+        foreach ($plan in $localPlans) {
+            $accountNumber++
+            $dialog=New-SfsuLocalRestoreDialog $plan $accountNumber $localPlans.Count
             try {
                 if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Restore cancelled before account/data changes.'; return }
                 $plan.LocalOptions=$dialog.Tag.Options; $dialog.Tag.Options=$null
             } finally { $dialog.Dispose() }
         }
-        $summary=@('Restore these backups? All targets will be checked again before account/data changes.','')+@($Plans | ForEach-Object {
-            $text=$_.DisplayName+' ('+$_.AccountType+')'
-            if ($_.AccountType -eq 'Local') { $text+='; Enabled='+$_.LocalOptions.Enabled+'; Administrator='+$_.LocalOptions.Administrator }
-            $text
-        })
+        $domainPlans=@($Plans | Where-Object { $_.AccountType -eq 'Domain' })
+        if ($domainPlans.Count) {
+            $dialog=New-SfsuDomainRestoreDialog $domainPlans
+            try {
+                if ($dialog.ShowDialog($script:SfsuUi.Form) -ne 'OK') { $script:SfsuUi.Status.Text='Restore cancelled before account/data changes.'; return }
+                for ($i=0; $i -lt $domainPlans.Count; $i++) { $domainPlans[$i].DomainOptions=[pscustomobject]@{Administrator=[bool]$dialog.Tag.List.GetItemChecked($i)} }
+            } finally { $dialog.Dispose() }
+        }
+        $summary=@('Restore these backups? All targets will be checked again before account/data changes.','')+@(Get-SfsuRestoreSummaryLines $Plans)
         if ([Windows.Forms.MessageBox]::Show($script:SfsuUi.Form,($summary -join "`r`n"),'Restore selected backups','OKCancel','Question') -ne 'OK') { $script:SfsuUi.Status.Text='Restore cancelled before account/data changes.'; return }
         $script:SfsuUi.ActiveRestorePlans=$Plans
         Start-SfsuUiTask 'Restore backups' $Plans; $started=$true

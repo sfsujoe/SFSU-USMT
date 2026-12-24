@@ -9,7 +9,9 @@
 # stored by SID. Nothing here assumes Windows was on C: or needs a service that
 # runs only in a normal Windows session.
 
-$script:OutsideSkipExtensions=@('*.exe','*.msi','*.ost','*.tmp')
+# Programs and installer or update packages are reinstalled, not copied; Outlook
+# caches and temporary files are rebuilt. Same list as the USMT rules in Sfsu.Policy.psm1.
+$script:OutsideSkipExtensions=@('*.exe','*.msi','*.msp','*.msu','*.msix','*.msixbundle','*.appx','*.appxbundle','*.ost','*.tmp')
 # Skipped only at the top level of a drive. A folder named Windows inside
 # someone's data is still copied.
 $script:OutsideSkipFolders=@('Windows','Windows.old','Program Files','Program Files (x86)','Program Files (Arm)','ProgramData','Documents and Settings',
@@ -364,15 +366,51 @@ function Write-SfsuOutsideSkipSummary($OutsideReview,$Run,[string]$StepId) {
     }
 }
 
-function Invoke-SfsuOutsideCapture {
-    # Returns $true when the backup should end with warnings. Errors here never
-    # undo the verified profile backups; they are reported as warnings.
-    param($OutsideReview,[object[]]$Backups,[string]$PackageRoot,[string[]]$ProfilePaths,$Run,[string]$StepId,$Control)
+function Get-SfsuOutsideCapturePlan($OutsideReview,[object[]]$Backups,[string]$PackageRoot,[string[]]$ProfilePaths) {
     $policies=@(foreach ($backup in $Backups) {
         $policy=$backup.Manifest.Engine.Policy
         [pscustomobject]@{ProfilePath=[string]$backup.Manifest.SourceProfile.Path;AdditionalInclusions=@($policy.AdditionalInclusions);AdditionalExclusions=@($policy.AdditionalExclusions);CloudRoots=@($policy.CloudRoots)}
     })
-    $plan=Get-SfsuOutsideCopyPlan $OutsideReview $policies $PackageRoot $ProfilePaths
+    Get-SfsuOutsideCopyPlan $OutsideReview $policies $PackageRoot $ProfilePaths
+}
+
+# Bytes a copy would read, for planning the progress display only. Skips the
+# excluded file types, links to other folders, and cloud files that are not
+# on this computer. Unreadable folders count as empty.
+function Measure-SfsuDataBytes([string]$Root,[string[]]$Exclude=@(),[string[]]$Names=@(),$Control=$null) {
+    $total=[long]0
+    $types=@($script:OutsideSkipExtensions | ForEach-Object { $_.TrimStart('*') })
+    # Offline, RecallOnOpen and RecallOnDataAccess (the last two have no enum name).
+    $notLocal=[int][IO.FileAttributes]::Offline -bor 0x40000 -bor 0x400000
+    if (@($Names).Count) {
+        foreach ($name in $Names) { try { $info=New-Object IO.FileInfo (Join-Path $Root $name); if ($info.Exists -and -not ([int]$info.Attributes -band $notLocal)) { $total+=$info.Length } } catch { } }
+        return $total
+    }
+    $skip=New-Object 'Collections.Generic.HashSet[string]'([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in @($Exclude | Where-Object { $_ })) { [void]$skip.Add(([string]$path).TrimEnd('\')) }
+    $stack=New-Object Collections.Generic.Stack[string]; $stack.Push($Root.TrimEnd('\')+'\'); $seen=0
+    while ($stack.Count) {
+        $folder=$stack.Pop()
+        if ($skip.Contains($folder.TrimEnd('\'))) { continue }
+        try {
+            foreach ($info in ([IO.DirectoryInfo]::new($folder)).EnumerateFileSystemInfos()) {
+                $seen++; if ($seen % 2000 -eq 0) { Test-SfsuMigrationCancellation $Control }
+                $attributes=$info.Attributes
+                if ($attributes -band [IO.FileAttributes]::Directory) { if (-not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($info.FullName) }; continue }
+                if ([int]$attributes -band $notLocal) { continue }
+                if ($info.Extension -in $types) { continue }
+                $total+=$info.Length
+            }
+        } catch { if ($_.Exception -is [OperationCanceledException]) { throw } }
+    }
+    $total
+}
+
+function Invoke-SfsuOutsideCapture {
+    # Returns $true when the backup should end with warnings. Errors here never
+    # undo the verified profile backups; they are reported as warnings.
+    param($OutsideReview,[object[]]$Backups,[string]$PackageRoot,[string[]]$ProfilePaths,$Run,[string]$StepId,$Control)
+    $plan=Get-SfsuOutsideCapturePlan $OutsideReview $Backups $PackageRoot $ProfilePaths
     Write-SfsuOutsideSkipSummary $OutsideReview $Run $StepId
     if (-not $plan.Items.Count) {
         Set-SfsuOutsideReference $Backups ([ordered]@{Version=1;Status='NothingSelected';Folder='';Id=''})
@@ -395,7 +433,8 @@ function Invoke-SfsuOutsideCapture {
         $data=Join-Path $target.Path 'Data'; [Sfsu.SafeFiles]::ReserveDirectory($data)
         # Save owners and permissions first: this is the state the restore brings
         # back. It also measures the data for the space check.
-        $entries=New-Object Collections.Generic.List[object]
+        # Progress: reading permissions is the first fifth, copying the rest.
+        $entries=New-Object Collections.Generic.List[object]; $read=0
         foreach ($item in $plan.Items) {
             Test-SfsuMigrationCancellation $Control
             Set-SfsuMigrationProgress $Control ('Reading permissions of '+$item.Source)
@@ -405,6 +444,7 @@ function Invoke-SfsuOutsideCapture {
                 DataFolder=('Data\'+$item.Number);PermissionFile=('Permissions\'+$item.Number+'.txt');PermissionSha256=(Get-SfsuOutsideFileHash $file)
                 Files=$stats.Files;Folders=$stats.Folders;Bytes=$stats.Bytes;LeftOutByType=$stats.LeftOutByType;LeftOutFolders=$stats.LeftOutFolders;PermissionsNotSaved=$stats.NotSaved
                 PermissionProblems=@($stats.Problems);ExitCode=$null;FilesCopied=$null;FilesFailed=$null;Status='NotCopied'})
+            $read++; Set-SfsuWorkflowPart $Control Outside (0.2*$read/$plan.Items.Count)
         }
         $record.Items=$entries.ToArray(); Save-SfsuOutsideRecord $target.Path $record
         $total=[decimal]0; foreach ($entry in $entries) { $total+=[decimal]$entry.Bytes }
@@ -416,7 +456,7 @@ function Invoke-SfsuOutsideCapture {
             Write-SfsuLogEvent -Run $Run -StepId $StepId -Severity WARNING -Message 'The backup drive uses FAT32, which cannot store files of 4 GB or more. Such files are listed as not copied. Use an exFAT or NTFS drive for backups.'
             $warnings=$true
         }
-        $number=0
+        $number=0; $copiedBytes=[decimal]0
         foreach ($entry in $entries) {
             Test-SfsuMigrationCancellation $Control; $number++
             $label='Copying '+$entry.Source+' ('+$number+'/'+$entries.Count+')'
@@ -441,6 +481,8 @@ function Invoke-SfsuOutsideCapture {
             if ($itemWarning) { $warnings=$true }
             Write-SfsuOutsideBackupCheckpoint $entry $result ([IO.Path]::GetFileName($log)) $Run $StepId
             $record.Items=$entries.ToArray(); Save-SfsuOutsideRecord $target.Path $record
+            $copiedBytes+=[decimal]$entry.Bytes
+            if ($total -gt 0) { Set-SfsuWorkflowPart $Control Outside ([double](0.2+0.8*$copiedBytes/$total)) } else { Set-SfsuWorkflowPart $Control Outside (0.2+0.8*$number/$entries.Count) }
         }
         $record.Status='Copied'
         if (@($entries | Where-Object { $_.Status -eq 'Failed' }).Count) { $record.Status='CopiedWithWarnings' }
@@ -463,7 +505,7 @@ function Write-SfsuOutsideBackupCheckpoint($Entry,$Log,[string]$LogName,$Run,[st
     $copied=$Entry.Files; if ($Log.Parsed) { $copied=$Log.Files.Copied }
     $text=$name+': copied '+(Format-SfsuCount $copied 'file')+' ('+(Format-SfsuBytes $(if ($Log.Parsed) { $Log.Bytes.Copied } else { $Entry.Bytes }))+').'
     if ($Entry.Origin -eq 'Added') { $text+=' This folder was added in the folder review.' }
-    if ($Entry.LeftOutByType) { $text+=' Left out '+(Format-SfsuCount $Entry.LeftOutByType 'program, installer, Outlook cache or temporary file')+' (.exe, .msi, .ost, .tmp).' }
+    if ($Entry.LeftOutByType) { $text+=' Left out '+(Format-SfsuCount $Entry.LeftOutByType 'program, installer, Outlook cache or temporary file')+' ('+(($script:OutsideSkipExtensions | ForEach-Object { $_.TrimStart('*') }) -join ', ')+').' }
     if ($Entry.LeftOutFolders) { $text+=' Left out '+(Format-SfsuCount $Entry.LeftOutFolders 'excluded folder')+' (cloud, toolkit, profile or reviewed exclusions).' }
     $list=@()
     $status='Passed'; $next=''
@@ -531,6 +573,18 @@ function Get-SfsuOutsideRestoreSets([object[]]$Plans,[string]$PackageRoot) {
         $sets[$id]=$set
     }
     @($sets.Values)
+}
+
+# Bytes the restore will copy: sets not restored here before, items that were
+# copied at backup. For planning the progress display only.
+function Get-SfsuOutsideRestoreBytes([object[]]$Sets) {
+    $total=[double]0
+    foreach ($set in @($Sets)) {
+        if ($set.Problem -or $null -eq $set.Record) { continue }
+        try { if (Get-SfsuOutsideRestoredDate $set.Id) { continue } } catch { }
+        foreach ($item in @($set.Record.Items | Where-Object { $_.Status -in @('Copied','CopiedWithWarnings','Failed') })) { $total+=[double]$item.Bytes }
+    }
+    $total
 }
 
 function Get-SfsuOutsideTarget($Item,[string]$SourceSystem,[string]$DestinationSystem,[hashtable]$Reserved) {
@@ -606,6 +660,7 @@ function Invoke-SfsuOutsideRestore {
     }
     $warnings=$false
     $destination=Get-SfsuOutsideSystemDrive
+    $planned=Get-SfsuOutsideRestoreBytes $sets; $doneBytes=[decimal]0
     foreach ($set in $sets) {
         Test-SfsuMigrationCancellation $Control
         $who=($set.Backups -join ', ')
@@ -637,6 +692,7 @@ function Invoke-SfsuOutsideRestore {
             Test-SfsuMigrationCancellation $Control
             $target=Get-SfsuOutsideTarget $item ([string]$record.SystemDrive) $destination $reserved
             $result=Invoke-SfsuOutsideRestoreItem $set $item $target $Run $StepId $Control
+            $doneBytes+=[decimal]$item.Bytes; if ($planned -gt 0) { Set-SfsuWorkflowPart $Control Outside ([double]($doneBytes/[decimal]$planned)) }
             if ($result.Warning) { $warnings=$true }
             if ($result.Fatal) { $fatal=$true }
         }
