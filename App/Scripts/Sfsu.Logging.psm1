@@ -388,7 +388,7 @@ function Write-SfsuCheckpoint {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Run, [Parameter(Mandatory)][string]$StepId,
         [Parameter(Mandatory)][ValidateSet('Passed','Warning','Failed','NotRun')][string]$Status,
-        [Parameter(Mandatory)][string]$Message, [string]$NextAction = '', [string]$Details = '')
+        [Parameter(Mandatory)][string]$Message, [string]$NextAction = '', [string]$Details = '', [string[]]$List = @())
     $journal = Assert-SfsuWritableRun $Run $StepId
     $state = Get-SfsuStepState $journal.Events $StepId
     if ($Status -ne 'NotRun' -and ($state.Started.Count -eq 0 -or $state.Finished.Count -gt 0)) {
@@ -397,7 +397,12 @@ function Write-SfsuCheckpoint {
     $severity = 'INFO'
     if ($Status -eq 'Warning') { $severity = 'WARNING' }
     if ($Status -eq 'Failed') { $severity = 'ERROR' }
-    Add-SfsuEvent -Run $Run -Type Checkpoint -StepId $StepId -Severity $severity -Message $Message -NextAction $NextAction -Details $Details -Data @{ Status = $Status }
+    $data = @{ Status = $Status }
+    # A short plain-language list shown under the checkpoint, such as files that
+    # were not copied. Bounded so one checkpoint cannot swell the journal.
+    $items = @($List | Where-Object { $_ } | Select-Object -First 50 | ForEach-Object { if ($_.Length -gt 1000) { $_.Substring(0,1000) } else { $_ } })
+    if ($items.Count) { $data.List = $items }
+    Add-SfsuEvent -Run $Run -Type Checkpoint -StepId $StepId -Severity $severity -Message $Message -NextAction $NextAction -Details $Details -Data $data
 }
 
 function Complete-SfsuLogStep {
@@ -503,6 +508,15 @@ function Update-SfsuLogReport {
             if ($checkpointStatus -eq 'Failed') { $checkpointLabel = '! ERROR' }
             if ($checkpointStatus -eq 'Warning') { $checkpointLabel = '! WARNING' }
             [void]$stepsHtml.Append('<div class="checkpoint"><strong>Checkpoint: ' + (ConvertTo-SfsuHtml $checkpointLabel) + '</strong> &mdash; ' + (ConvertTo-SfsuHtml $checkpoint.Message))
+            # Data is a dictionary in the live cache and an object once read back.
+            $list = @()
+            if ($checkpoint.Data -is [Collections.IDictionary]) { if ($checkpoint.Data.Contains('List')) { $list = @($checkpoint.Data['List']) } }
+            elseif ($checkpoint.Data.PSObject.Properties['List']) { $list = @($checkpoint.Data.List) }
+            if ($list.Count) {
+                [void]$stepsHtml.Append('<ul class="checkpoint-list">')
+                foreach ($entry in $list) { [void]$stepsHtml.Append('<li>' + (ConvertTo-SfsuHtml ([string]$entry)) + '</li>') }
+                [void]$stepsHtml.Append('</ul>')
+            }
             if ($checkpoint.NextAction) { [void]$stepsHtml.Append('<br><span>Next action: ' + (ConvertTo-SfsuHtml $checkpoint.NextAction) + '</span>') }
             [void]$stepsHtml.Append('</div>')
         }

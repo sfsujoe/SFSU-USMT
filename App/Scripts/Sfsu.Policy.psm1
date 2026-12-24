@@ -1,7 +1,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 Import-Module (Join-Path $PSScriptRoot 'Sfsu.Logging.psm1')
-$script:PolicyVersion='2026.11.26.1'
+$script:PolicyVersion='2026.12.20.1'
 
 function Read-SfsuSmallText([string]$Path) {
     $info=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -203,7 +203,40 @@ function Resolve-SfsuAdditionalFolder([string]$Path,$Profile,[switch]$Include,[s
     $full=Expand-SfsuProfileLocation $Path $Profile -AllowProfileRoot:$Include
     if ($full -notmatch '^[A-Za-z]:\\' -or ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))).DriveType -ne [IO.DriveType]::Fixed) { throw 'Choose a folder on a local fixed drive.' }
     if ($MustExist -and -not [IO.Directory]::Exists($full)) { throw ('The selected folder is unavailable: '+$full) }
+    if ($Include) { Assert-SfsuIncludableFolder $full }
     $full
+}
+
+# A folder outside the profile is copied by Robocopy for everyone, so an added
+# inclusion must not hold anyone's profile (for example C:\Users). The folder
+# itself may be the selected profile: that becomes a USMT include rule.
+function Assert-SfsuFolderHoldsNoProfiles([string]$Folder,[string[]]$Profiles=@()) {
+    $outer=$Folder.TrimEnd('\')
+    foreach ($profile in @($Profiles | Where-Object { $_ })) {
+        $inner=([string]$profile).TrimEnd('\')
+        if ($inner -ine $outer -and $inner.StartsWith($outer+'\',[StringComparison]::OrdinalIgnoreCase)) { throw ('Choose a folder that holds no user profiles. '+$Folder+' contains '+$inner+'.') }
+    }
+}
+
+# An added inclusion must not be Windows or a whole program/shared-data folder.
+# Anything under Windows holds no user data. Program Files, Program Files (x86)
+# and ProgramData are refused only as a whole: an app's own subfolder there
+# can hold data worth keeping. Checked on every fixed drive, because the old
+# Windows may not be on C: or may sit beside a second copy.
+function Assert-SfsuIncludableFolder([string]$Full) {
+    $full=$Full.TrimEnd('\')
+    $root=[IO.Path]::GetPathRoot($full).TrimEnd('\')
+    $windows=@(($root+'\Windows'),[Environment]::GetFolderPath('Windows')) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    foreach ($folder in $windows) {
+        if ($full -ieq $folder -or $full.StartsWith($folder+'\',[StringComparison]::OrdinalIgnoreCase)) {
+            throw ('Windows system folders cannot be added: '+$full+'. Nothing under '+$folder+' is employee data.')
+        }
+    }
+    $whole=@('Program Files','Program Files (x86)','Program Files (Arm)','ProgramData' | ForEach-Object { $root+'\'+$_ })
+    $whole+=@([Environment]::GetFolderPath('ProgramFiles'),[Environment]::GetFolderPath('ProgramFilesX86'),[Environment]::GetFolderPath('CommonApplicationData') | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    if (@($whole | Where-Object { $_ -ieq $full }).Count) {
+        throw ('The whole '+[IO.Path]::GetFileName($full)+' folder cannot be added. Choose the subfolder of the program whose data is needed, such as '+$full+'\<program name>.')
+    }
 }
 
 function Get-SfsuCaptureFolderPolicy {
@@ -260,13 +293,19 @@ function Add-SfsuXmlPattern($Document,$ObjectSet,[string]$Type,[string]$Value) {
 }
 
 function New-SfsuMigrationPolicy {
-    param([string]$Path,$Review,[string]$PackageRoot,[string[]]$OtherProfiles=@())
+    param([string]$Path,$Review,[string]$PackageRoot,[string[]]$OtherProfiles=@(),$OutsideExclusions=$null)
     if (-not $Review.Reviewed) { throw 'Review included and excluded folders before capture.' }
     $document=New-Object Xml.XmlDocument
     $migration=$document.CreateElement('migration'); $migration.SetAttribute('urlid','https://sfsu.edu/usmt/policy/'+$script:PolicyVersion); [void]$document.AppendChild($migration)
     $profile=$Review.Profile
     $folders=Get-SfsuCaptureFolderPolicy $Review $PackageRoot $OtherProfiles
     $browserRoots=$folders.BrowserRoots
+    $profileRoot=$profile.ProfilePath.TrimEnd('\')
+    $outsideFolders=@($folders.AdditionalInclusions | Where-Object { -not ($_ -ieq $profileRoot -or $_.StartsWith($profileRoot+'\',[StringComparison]::OrdinalIgnoreCase)) })
+    $outsideRoots=@()
+    if ($null -ne $OutsideExclusions) { $outsideFolders+=@($OutsideExclusions.Folders); $outsideRoots=@($OutsideExclusions.Roots) }
+    # USMT patterns reserve square brackets; a wildcard stands in for them here.
+    $outsideFolders=@($outsideFolders | Where-Object { $_ } | ForEach-Object { (([string]$_).TrimEnd('\')) -replace '[\[\]]','*' } | Sort-Object -Unique)
     foreach ($context in @('User','System')) {
         $component=$document.CreateElement('component'); $component.SetAttribute('type','Documents'); $component.SetAttribute('context',$context); [void]$migration.AppendChild($component)
         $display=$document.CreateElement('displayName'); $display.InnerText='SFSU policy '+$context; [void]$component.AppendChild($display)
@@ -274,7 +313,8 @@ function New-SfsuMigrationPolicy {
         $rules=$document.CreateElement('rules'); [void]$role.AppendChild($rules)
         $exclude=$document.CreateElement('unconditionalExclude'); [void]$rules.AppendChild($exclude)
         $objects=$document.CreateElement('objectSet'); [void]$exclude.AppendChild($objects)
-        foreach ($extension in @('exe','msi','ost','tmp')) {
+        # Same file types as Robocopy's list in Sfsu.OutsideProfiles.ps1.
+        foreach ($extension in @('exe','msi','msp','msu','msix','msixbundle','appx','appxbundle','ost','tmp')) {
             $scriptNode=$document.CreateElement('script')
             $scriptNode.InnerText='MigXmlHelper.GenerateDrivePatterns("* [*.'+$extension+']", "Fixed")'
             [void]$objects.AppendChild($scriptNode)
@@ -285,6 +325,9 @@ function New-SfsuMigrationPolicy {
             Add-SfsuXmlPattern $document $objects File ($base+' [*]')
             Add-SfsuXmlPattern $document $objects File ($root.TrimEnd('\')+'\* [*]')
         }
+        # Robocopy copies data outside user profiles once per run (D114).
+        foreach ($root in $outsideFolders) { Add-SfsuXmlPattern $document $objects File ($root+' [*]'); Add-SfsuXmlPattern $document $objects File ($root+'\* [*]') }
+        foreach ($root in $outsideRoots) { Add-SfsuXmlPattern $document $objects File ($root.TrimEnd('\')+'\ [*]') }
         foreach ($key in @('HKLM\SOFTWARE\Microsoft\Windows Defender','HKLM\SOFTWARE\Microsoft\Windows Advanced Threat Protection','HKCU\SOFTWARE\Microsoft\Windows Defender','HKLM\SYSTEM\CurrentControlSet\Services\WinDefend','HKLM\SYSTEM\CurrentControlSet\Services\WdNisSvc','HKLM\SOFTWARE\Policies\Microsoft\Windows Defender')) {
             Add-SfsuXmlPattern $document $objects Registry ($key+' [*]'); Add-SfsuXmlPattern $document $objects Registry ($key+'\* [*]')
         }
@@ -303,7 +346,7 @@ function New-SfsuMigrationPolicy {
         }
         foreach ($folder in $folders.AdditionalInclusions) {
             $insideProfile=$folder -ieq $profile.ProfilePath.TrimEnd('\') -or $folder.StartsWith($profile.ProfilePath.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)
-            if (($insideProfile -and $context -eq 'User') -or (-not $insideProfile -and $context -eq 'System')) {
+            if ($insideProfile -and $context -eq 'User') {
                 $root=$folder
                 if ($insideProfile) { $root='%CSIDL_PROFILE%'+$folder.Substring($profile.ProfilePath.TrimEnd('\').Length) }
                 $include=$document.CreateElement('include'); [void]$rules.AppendChild($include)
@@ -318,7 +361,7 @@ function New-SfsuMigrationPolicy {
         }
     }
     Write-SfsuAtomicText $Path $document.OuterXml
-    [pscustomobject]@{Version=$script:PolicyVersion;CloudRoots=$folders.CloudRoots;BrowserRoots=$browserRoots;AdditionalInclusions=$folders.AdditionalInclusions;AdditionalExclusions=$folders.AdditionalExclusions;ExcludedFolders=$folders.ExcludedFolders;AssumesCloudUploadsComplete=$true;Efs='copyraw';EncryptedStore=$false}
+    [pscustomobject]@{Version=$script:PolicyVersion;CloudRoots=$folders.CloudRoots;BrowserRoots=$browserRoots;AdditionalInclusions=$folders.AdditionalInclusions;AdditionalExclusions=$folders.AdditionalExclusions;ExcludedFolders=$folders.ExcludedFolders;AssumesCloudUploadsComplete=$true;OutsideProfileFolders=$outsideFolders;OutsideProfileRoots=$outsideRoots;Efs='copyraw';EncryptedStore=$false}
 }
 
 function Set-SfsuGeneratedConfig([string]$Path) {
@@ -351,4 +394,4 @@ function Set-SfsuGeneratedConfig([string]$Path) {
     $defender
 }
 
-Export-ModuleMember -Function Get-SfsuLocationReview,New-SfsuMigrationPolicy,Set-SfsuGeneratedConfig,Expand-SfsuProfileLocation,Resolve-SfsuAdditionalFolder,Get-SfsuCaptureFolderPolicy
+Export-ModuleMember -Function Get-SfsuLocationReview,New-SfsuMigrationPolicy,Set-SfsuGeneratedConfig,Expand-SfsuProfileLocation,Resolve-SfsuAdditionalFolder,Assert-SfsuFolderHoldsNoProfiles,Get-SfsuCaptureFolderPolicy

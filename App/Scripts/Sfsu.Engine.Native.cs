@@ -182,6 +182,7 @@ namespace Sfsu.Engine {
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetUserSetInfo(string server,string user,int level,ref Flags flags,out uint parameter);
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetLocalGroupAddMembers(string server,string group,int level,ref Member member,int total);
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetLocalGroupDelMembers(string server,string group,int level,ref Member member,int total);
+  [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetLocalGroupGetMembers(string server,string group,int level,out IntPtr buffer,int size,out int read,out int total,IntPtr resume);
   [DllImport("netapi32.dll",CharSet=CharSet.Unicode)] static extern int NetUserGetLocalGroups(string server,string user,int level,uint flags,out IntPtr buffer,int size,out int read,out int total);
   [DllImport("netapi32.dll")] static extern int NetApiBufferFree(IntPtr buffer);
   [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern int RegLoadAppKey(string file,out SafeRegistryHandle key,int access,int options,int reserved);
@@ -233,10 +234,59 @@ namespace Sfsu.Engine {
     if((member && result==1378) || (!member && result==1377)) return; Check(result,"Cannot apply local group membership");
    } finally { Marshal.FreeHGlobal(pointer); }
   }
+  // Direct membership by SID. Level 0 returns SIDs only, so a domain account is
+  // checked without looking its name up or contacting a domain controller.
+  public static bool IsDirectMember(string accountSid,string groupSid) {
+   SecurityIdentifier wanted=new SecurityIdentifier(accountSid);
+   IntPtr buffer; int read,total; int result=NetLocalGroupGetMembers(null,GroupName(groupSid),0,out buffer,-1,out read,out total,IntPtr.Zero);
+   try {
+    Check(result,"Cannot read local group members");
+    for(int i=0;i<read;i++) if(wanted.Equals(new SecurityIdentifier(Marshal.ReadIntPtr(buffer,i*IntPtr.Size)))) return true;
+    return false;
+   } finally { if(buffer!=IntPtr.Zero) NetApiBufferFree(buffer); }
+  }
   public static bool IsAdministrator(string name) {
    IntPtr buffer; int read,total; Check(NetUserGetLocalGroups(null,name,0,1,out buffer,-1,out read,out total),"Cannot verify local groups");
    try { string admin=GroupName("S-1-5-32-544"); for(int i=0;i<read;i++) { string group=Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer,i*IntPtr.Size)); if(String.Equals(group,admin,StringComparison.OrdinalIgnoreCase)) return true; } return false; }
    finally { NetApiBufferFree(buffer); }
+  }
+ }
+
+ // Owner and permissions of files and folders outside user profiles (D115).
+ // Backup semantics honor the backup/restore rights enabled for the host, so a
+ // folder that shuts administrators out can still be read and written. Links are
+ // opened, never followed. Values are SDDL text with SIDs, never account names.
+ public static class ItemSecurity {
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+  [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetKernelObjectSecurity(SafeFileHandle handle,uint parts,byte[] buffer,int size,out int needed);
+  [DllImport("advapi32.dll",SetLastError=true)] static extern bool SetKernelObjectSecurity(SafeFileHandle handle,uint parts,byte[] buffer);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool GetVolumeInformation(string root,StringBuilder name,int nameSize,out uint serial,out uint length,out uint flags,StringBuilder system,int systemSize);
+  static SafeFileHandle Open(string path,uint access) {
+   string native=path.StartsWith(@"\\") ? path : @"\\?\"+path;
+   SafeFileHandle handle=CreateFile(native,access,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+   if(handle.IsInvalid) throw new Win32Exception();
+   return handle;
+  }
+  public static string Read(string path) {
+   using(SafeFileHandle handle=Open(path,0x20000)) {
+    int size; GetKernelObjectSecurity(handle,5,null,0,out size); if(size==0) throw new Win32Exception();
+    byte[] data=new byte[size]; if(!GetKernelObjectSecurity(handle,5,data,size,out size)) throw new Win32Exception();
+    return new System.Security.AccessControl.RawSecurityDescriptor(data,0).GetSddlForm(System.Security.AccessControl.AccessControlSections.Owner|System.Security.AccessControl.AccessControlSections.Access);
+   }
+  }
+  public static void Write(string path,string sddl) {
+   var saved=new System.Security.AccessControl.RawSecurityDescriptor(sddl);
+   if(saved.Owner==null || saved.DiscretionaryAcl==null) throw new InvalidOperationException("The saved owner or permissions are missing.");
+   saved.SetFlags(saved.ControlFlags|System.Security.AccessControl.ControlFlags.DiscretionaryAclAutoInheritRequired);
+   byte[] data=new byte[saved.BinaryLength]; saved.GetBinaryForm(data,0);
+   using(SafeFileHandle handle=Open(path,0xC0000)) { if(!SetKernelObjectSecurity(handle,5,data)) throw new Win32Exception(); }
+  }
+  // File system name of the volume holding a local or UNC folder, such as NTFS,
+  // exFAT or FAT32. Empty when Windows cannot tell.
+  public static string FileSystem(string root) {
+   var name=new StringBuilder(261); var system=new StringBuilder(261); uint serial,length,flags;
+   if(!GetVolumeInformation(root,name,name.Capacity,out serial,out length,out flags,system,system.Capacity)) return "";
+   return system.ToString();
   }
  }
 }

@@ -379,8 +379,10 @@ function Save-SfsuPrinterCapture($Reviews,$Backups,$Run,$Control) {
             if ($printer.Kind -eq 'PlugAndPlay') { $reminders+=@([ordered]@{Name=[string]$printer.Name;Kind='PlugAndPlay';DriverName=[string]$printer.DriverName}) }
         }
         $inventory=@();if ($selected.Count) { $inventory=@(Get-SfsuPrinterInventory) }
+        $done=0
         foreach ($printer in $selected) {
             Test-SfsuMigrationCancellation $Control
+            Set-SfsuWorkflowPart $Control Printers ($done/$selected.Count);$done++
             try {
                 $current=@($inventory | Where-Object Name -eq $printer.Name)
                 if ($current.Count -ne 1 -or (Get-SfsuPrinterKey $printer) -cne (Get-SfsuPrinterKey $current[0])) { throw 'Printer changed since review; refresh and select it again.' }
@@ -608,12 +610,22 @@ function Test-SfsuIppEndpoint([string]$Url,[int]$Milliseconds=10000) {
 
 function Get-SfsuIppCandidates($Printer) {
     # Captured queue URL first, then the standard IPP Everywhere/Mopria
-    # endpoints on the device address (IPP and IPP over TLS, port 631).
+    # endpoints on the device address: IPP and IPP over TLS on port 631, then
+    # IPP over TLS on the HTTPS port (443), which some devices or networks
+    # allow when 631 is closed or filtered.
     $hostPart=$Printer.Address;if ($hostPart -match ':' -and $hostPart -notmatch '^\[') { $hostPart='['+$hostPart+']' }
     $list=@()
     if ($Printer.IppURL) { $list+=([string](Get-SfsuPrinterUri $Printer.IppURL)) }
-    $list+=@(('http://'+$hostPart+':631/ipp/print'),('https://'+$hostPart+':631/ipp/print'))
+    $list+=@(('http://'+$hostPart+':631/ipp/print'),('https://'+$hostPart+':631/ipp/print'),('https://'+$hostPart+'/ipp/print'))
     @($list | Select-Object -Unique)
+}
+
+function Get-SfsuIppCandidatePort([string]$Url) {
+    # TCP port a candidate URL connects to. ipp/ipps without a port use 631
+    # (RFC 8010, RFC 7472); http/https use their standard ports.
+    $uri=[Uri]$Url
+    if ($uri.Port -gt 0) { return $uri.Port }
+    631
 }
 
 function Get-SfsuFallbackConnection($Printer) {
@@ -740,11 +752,13 @@ function Restore-SfsuPrinters($Plans,$Run,$Control) {
             }
         }
         $ippSupported=$false;try { $ippSupported=Test-SfsuPrinterIppSupport } catch { $ippSupported=$false }
+        $printerTotal=@($savedPlans | ForEach-Object { @($_.Plan.PrinterSelection) } | Select-Object -Unique).Count;$printerDone=0
         foreach ($entry in $savedPlans) {
             foreach ($printer in @($entry.Printers | Where-Object { $_.Name -notin $entry.Plan.PrinterSelection })) { Write-SfsuPrinterResult $Run $printer.Name Excluded 'Not selected for this restore.' }
             foreach ($name in @($entry.Plan.PrinterSelection)) {
                 Test-SfsuMigrationCancellation $Control
                 if ($seen.ContainsKey($name)) { continue };$seen[$name]=$true
+                if ($printerTotal) { Set-SfsuWorkflowPart $Control Printers ($printerDone/$printerTotal) };$printerDone++
                 if ($conflicts.ContainsKey($name)) { $warning=$true;Write-SfsuPrinterResult $Run $name Conflict 'Selected backups contain different connection details or defaults; no version was applied.';continue }
                 $matches=@($entry.Printers | Where-Object Name -eq $name)
                 if ($matches.Count -ne 1) { $warning=$true;Write-SfsuPrinterResult $Run $name Failed 'Printer is not in the saved selection.';continue }
@@ -760,13 +774,23 @@ function Restore-SfsuPrinters($Plans,$Run,$Control) {
                         throw ('No network address was captured or typed. Manual setup is needed. Saved ConnectionType='+$printer.ConnectionType+'; Port='+$printer.PortName+'. '+$printer.EndpointError)
                     }
                     $expected=$printer;$method='';$ippError=''
-                    $ippReachable=Test-SfsuPrinterReachable $printer.Address 631
+                    # Check each candidate URL on its own port; a device can be
+                    # reachable on 443 while 631 is closed or filtered.
+                    $candidates=@(Get-SfsuIppCandidates $printer);$portState=@{}
+                    foreach ($candidate in $candidates) {
+                        $port=Get-SfsuIppCandidatePort $candidate
+                        if (-not $portState.ContainsKey($port)) { $portState[$port]=[bool](Test-SfsuPrinterReachable $printer.Address $port) }
+                    }
+                    $openPorts=@($portState.Keys | Where-Object { $portState[$_] } | Sort-Object)
+                    $ippReachable=$openPorts.Count -gt 0
+                    $ippPortList=(@($portState.Keys | Sort-Object) -join ', ')
                     if (-not $ippSupported) { $ippError='This Windows PrintManagement module has no IppURL support.' }
-                    elseif (-not $ippReachable) { $ippError='The device did not answer on the IPP port (631).' }
+                    elseif (-not $ippReachable) { $ippError=('The device did not answer on any IPP port ('+$ippPortList+').') }
                     else {
                         $timedOut=$false
-                        foreach ($candidate in Get-SfsuIppCandidates $printer) {
+                        foreach ($candidate in $candidates) {
                             if ($timedOut) { break }
+                            if (-not $portState[(Get-SfsuIppCandidatePort $candidate)]) { $ippError=($ippError+' '+$candidate+': port not reachable.').Trim();continue }
                             if (-not (Test-SfsuIppEndpoint $candidate)) { $ippError=($ippError+' '+$candidate+': the device did not answer an IPP request within 10 seconds.').Trim();continue }
                             $attemptError=''
                             try { Invoke-SfsuPrinterCommand 'Add-Printer' @{Name=$name;IppURL=$candidate} $Control 90 }
@@ -802,7 +826,7 @@ function Restore-SfsuPrinters($Plans,$Run,$Control) {
                         } catch {
                             if ($_.Exception -is [OperationCanceledException]) { throw }
                             if (-not $ippReachable -and -not $rawReachable -and -not @(Get-Printer -ErrorAction SilentlyContinue | Where-Object Name -eq $name).Count) {
-                                $warning=$true;Write-SfsuPrinterResult $Run $name Deferred ('The printer did not answer from this computer (offline, off-site or on another network), and no driver-based queue could be created. The saved record is kept; set it up where the printer is reachable. '+$_.Exception.Message);continue
+                                $warning=$true;Write-SfsuPrinterResult $Run $name Deferred ('The printer did not answer from this computer (offline, off-site or on another network), and no driver-based queue could be created. The saved record is kept; set it up where the printer is reachable. Address '+$printer.Address+'; ports tried: '+$ippPortList+' (IPP), '+$rawPort+' (RAW/LPR). '+$_.Exception.Message);continue
                             }
                             $message=$_.Exception.Message;if ($ippError) { $message+=' Driverless IPP: '+$ippError }
                             throw $message

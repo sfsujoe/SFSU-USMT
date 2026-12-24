@@ -40,6 +40,9 @@ $quick=Join-Path $root 'exit.ps1'; [IO.File]::WriteAllText($quick,'exit 37')
 $arguments=& $module { param($path) '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '+(ConvertTo-SfsuNativeArgument $path) } $quick
 $run=[Sfsu.Engine.NativeRun]::new($executable,$arguments,$root)
 try { $deadline=[DateTime]::UtcNow.AddSeconds(15); while (-not $run.Poll(100) -and [DateTime]::UtcNow -lt $deadline) { }; Assert-True ($run.ExitCode -eq 37) 'The supervised process preserves a real nonzero exit code.' } finally { $run.Dispose() }
+# Read-only group checks by SID; no membership is changed.
+$builtIn=@(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { $_.SID -match '-500$' })[0].SID
+Assert-True ([Sfsu.Engine.Accounts]::IsDirectMember($builtIn,'S-1-5-32-544') -and -not [Sfsu.Engine.Accounts]::IsDirectMember('S-1-5-21-1-2-3-1001','S-1-5-32-544')) 'Direct Administrators membership is read by SID.'
 Assert-True ([Sfsu.Engine.Locations]::FreeBytes($root) -gt 0) 'Native free-space measurement works on the fixture volume.'
  $noisy=Join-Path $root 'output.ps1';[IO.File]::WriteAllText($noisy,'[Console]::Out.Write(("x"*1048576));[Console]::Error.Write(("y"*1048576));exit 7')
  $arguments=& $module { param($path) '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '+(ConvertTo-SfsuNativeArgument $path) } $noisy
